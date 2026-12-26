@@ -1,93 +1,85 @@
 package main
 
-import (
-	_ "sync" // Used in types.go
-)
+import "log"
 
-// NewWorkerPool creates a new worker pool
+// NewWorkerPool creates a bounded queue shared by normal and rapid checks.
 func NewWorkerPool(workers int) *WorkerPool {
-	wp := &WorkerPool{
-		workers:  workers,
-		taskChan: make(chan func(), workers*2), // Buffered channel
-		stopChan: make(chan struct{}),
-	}
-	
-	// Start workers
+	wp := &WorkerPool{taskChan: make(chan func(), workers*2)}
 	for i := 0; i < workers; i++ {
 		wp.wg.Add(1)
 		go wp.worker()
 	}
-	
 	return wp
 }
 
-// worker processes tasks from the task channel
 func (wp *WorkerPool) worker() {
 	defer wp.wg.Done()
-	
-	for {
-		select {
-		case task := <-wp.taskChan:
-			// Execute task with panic recovery
-			func() {
-				defer func() {
-					if r := recover(); r != nil {
-						// Log panic but continue
-					}
-				}()
-				task()
+	for task := range wp.taskChan {
+		func() {
+			defer wp.pending.Done()
+			defer func() {
+				if r := recover(); r != nil {
+					log.Printf("Recovered from panic in worker: %v", r)
+				}
 			}()
-			
-		case <-wp.stopChan:
-			return
-		}
+			task()
+		}()
 	}
 }
 
-// Submit submits a task to the worker pool
+// Submit queues a task without waiting for space.
 func (wp *WorkerPool) Submit(task func()) bool {
+	return wp.enqueue(task, false)
+}
+
+func (wp *WorkerPool) enqueue(task func(), wait bool) bool {
+	wp.mu.RLock()
+	defer wp.mu.RUnlock()
+	if wp.stopped {
+		return false
+	}
+	wp.pending.Add(1)
+	if wait {
+		wp.taskChan <- task
+		return true
+	}
 	select {
 	case wp.taskChan <- task:
 		return true
 	default:
-		return false // Pool is full
+		wp.pending.Done()
+		return false
 	}
 }
 
-// Stop gracefully stops the worker pool
+// Run waits for capacity and completion. A full queue must never be reported
+// as a failed ping.
+func (wp *WorkerPool) Run(task func()) bool {
+	done := make(chan struct{})
+	if !wp.enqueue(func() {
+		defer close(done)
+		task()
+	}, true) {
+		return false
+	}
+	<-done
+	return true
+}
+
+// Stop rejects new tasks and drains all previously accepted tasks.
 func (wp *WorkerPool) Stop() {
 	wp.mu.Lock()
-	if wp.stopped {
-		wp.mu.Unlock()
-		return // Already stopped
+	if !wp.stopped {
+		wp.stopped = true
+		close(wp.taskChan)
 	}
-	wp.stopped = true
 	wp.mu.Unlock()
-	
-	close(wp.stopChan)
 	wp.wg.Wait()
 }
 
-// WaitForCompletion waits for all submitted tasks to complete
+// WaitForCompletion waits for submitted tasks without replacing the worker queue.
 func (wp *WorkerPool) WaitForCompletion() {
 	wp.mu.Lock()
-	if wp.stopped {
-		wp.mu.Unlock()
-		return // Pool is stopped, cannot restart
-	}
-	
-	// Close task channel temporarily
-	oldTaskChan := wp.taskChan
-	wp.taskChan = make(chan func(), wp.workers*2)
-	wp.mu.Unlock()
-	
-	close(oldTaskChan)
-	wp.wg.Wait()
-	
-	// Restart workers with new task channel
-	for i := 0; i < wp.workers; i++ {
-		wp.wg.Add(1)
-		go wp.worker()
-	}
+	defer wp.mu.Unlock()
+	wp.pending.Wait()
 }
-

@@ -14,6 +14,7 @@ import (
 func main() {
 	// CLI flags
 	setPassword := flag.Bool("set-password", false, "Generate Argon2id hash for a new password")
+	installerSetting := flag.String("print-installer-config", "", "Print use_raw_sockets or the enabled http_listen address and exit")
 	flag.Parse()
 	
 	// Handle password generation
@@ -22,9 +23,10 @@ func main() {
 		return
 	}
 
-	// Initialize structured logger
-	initLogger()
-	LogInfo("Ping Monitor Service Starting")
+	if *installerSetting == "" {
+		initLogger()
+		LogInfo("Ping Monitor Service Starting")
+	}
 	
 	// Load configuration
 	config, err := loadConfig("config.json")
@@ -33,21 +35,20 @@ func main() {
 		log.Fatalf("❌ Failed to load configuration: %v", err)
 	}
 
-	// Set defaults for optional fields
-	if config.StateFilePath == "" {
-		config.StateFilePath = "./state.json"
-	}
-	if config.StateSaveIntervalSeconds <= 0 {
-		config.StateSaveIntervalSeconds = 5 // Default throttle: max 1 save per 5 seconds
-	}
-	if config.RecentEventsBufferSize <= 0 {
-		config.RecentEventsBufferSize = 1000
-	}
-	if config.DNSCacheTTLMinutes <= 0 {
-		config.DNSCacheTTLMinutes = 60
-	}
-	if config.StaggerWindowSeconds <= 0 {
-		config.StaggerWindowSeconds = 20 // Default: distribute pings over 20 seconds
+	// Fresh installs can still have placeholder credentials. Only expose the
+	// two settings needed by the installer, using the service's JSON decoder.
+	if *installerSetting != "" {
+		switch *installerSetting {
+		case "use_raw_sockets":
+			fmt.Println(config.UseRawSockets)
+		case "http_listen":
+			if config.HTTPEnabled {
+				fmt.Println(config.HTTPListen)
+			}
+		default:
+			log.Fatal("Unknown installer setting")
+		}
+		return
 	}
 
 	// Validate configuration
@@ -75,8 +76,6 @@ func main() {
 		
 		// Stop monitor (this will save state and clean up all goroutines)
 		monitor.Stop()
-		
-		os.Exit(0)
 	}()
 
 	monitor.Start()

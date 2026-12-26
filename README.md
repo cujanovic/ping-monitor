@@ -38,6 +38,8 @@ This service uses [Brevo](https://www.brevo.com/) (formerly Sendinblue) for reli
 
 ### 1. Install Dependencies
 
+Use Go 1.26 or newer.
+
 ```bash
 go mod tidy
 ```
@@ -150,7 +152,7 @@ Edit `config.json` to add your monitoring targets:
 
 #### Development:
 ```bash
-go run main.go
+go run .
 ```
 
 #### Production:
@@ -259,12 +261,15 @@ sudo systemctl restart ping-monitor
 - `/` - Homepage with target list and stats
 - `/reports` - Reports index page
 - `/report_now` - Current state and recent logs
-- `/report_all` - Full report with email summaries
+- `/report_all` - Full report with the latest generated summary and its delivery status
+- `/reports/graphs` - Historical graphs and CSV or JSON export
 
 **Public** (always accessible):
-- `/status` - Health check for monitoring tools
+- `/status` - Health check for monitoring tools. Disabled targets are counted separately and do not affect health. With authentication enabled, `?details=true` includes target names and addresses only for signed-in users.
 - `/login` - Login page
 - `/logout` - Logout
+
+The health endpoint counts targets awaiting a first check under `targets.pending`. An untested target stays pending unless the monitor restored a confirmed incident. The endpoint returns HTTP 503 when any enabled target is down or all enabled targets are pending. It returns HTTP 200 while only some targets are pending, for degraded performance, and when all targets are disabled. Detailed responses include a measured `uptime_percent` of zero and omit the field when there are no scheduled samples.
 
 ### Disable Authentication
 
@@ -296,19 +301,20 @@ See **[AUTHENTICATION.md](AUTHENTICATION.md)**
 - **ping_count**: Number of ping packets to send per check (default: 3)
 - **ping_time_threshold_ms**: Global latency threshold in milliseconds (default: 200ms)
 - **packet_loss_threshold_percent**: Global packet loss threshold as percentage (default: 50%)
-- **alert_cooldown_minutes**: Minimum time between repeat alerts for the same issue (default: 15 minutes)
-- **email_rate_limit_per_hour**: Maximum emails to send per hour (default: 60, protects against quota exhaustion)
+- **alert_cooldown_minutes** sets the minimum time between repeat alerts for the same issue. The default is 15 minutes. Set it to 0 to disable the cooldown.
+- **email_rate_limit_per_hour** limits all alert and summary emails combined to 60 per rolling hour by default.
+- **email_critical_reserve_percent** reserves a share of the hourly budget for down and recovery alerts. The default is 30%. Set it to 0 to disable the reserve.
 - **max_concurrent_pings**: Maximum number of concurrent ping operations (default: 10, optimizes for large target lists)
 - **default_timeout_seconds**: Default timeout for ping operations in seconds (default: 10)
-- **report_time_offset_hours**: Timezone offset for report timestamps in hours (default: 0, e.g., +1 for UTC+1, -5 for UTC-5)
+- **report_time_offset_hours** sets a fixed UTC offset from −12 to +14 for scheduling and report timestamps. It defaults to UTC and does not follow the host clock or daylight saving changes.
 - **summary_report_enabled**: Enable daily/weekly summary reports (default: false)
 - **summary_report_schedule**: Report frequency - "daily" or "weekly" (default: "daily")
 - **summary_report_time**: Time to send reports in HH:MM format (default: "09:00")
-- **http_enabled**: Enable HTTP dashboard (default: true)
+- **http_enabled** controls the dashboard. The supplied configuration enables it. Omitting the setting leaves it off.
 - **http_listen**: HTTP server address and port (default: "127.0.0.1:8080")
 - **http_log_lines**: Number of log lines to show in dashboard (default: 20)
-- **http_rate_limit_per_minute**: Rate limit for HTTP requests per IP (default: 60)
-- **reports_directory**: Directory to store email report files (default: "./reports")
+- **http_rate_limit_per_minute** limits dashboard and API requests per IP. The default is 60. Set it to 0 to disable this limit.
+- **reports_directory** selects where to save summary reports. The supplied configuration uses `./reports`. An empty or omitted path disables file storage.
 - **reports_keep_count**: Number of historical reports to keep (default: 10)
 - **log_buffer_flush_seconds**: Log buffer flush interval in seconds (default: 5)
 - **recent_incidents_hours**: How many hours of recent incidents to show in reports (default: 24)
@@ -452,7 +458,7 @@ Report Generated: 2024-01-16 09:00:00
 
 Target: Google DNS (8.8.8.8)
   Uptime: 100.00% (288/288 checks successful)
-  Failed Checks: 0
+  Threshold violations: 0
   Latency: avg=28.45ms, min=15.20ms, max=45.80ms
   High Latency Events: 0
   Avg Packet Loss: 0.0%
@@ -460,7 +466,7 @@ Target: Google DNS (8.8.8.8)
 
 Target: Local Router (192.168.1.1)
   Uptime: 95.83% (276/288 checks successful)
-  Failed Checks: 12
+  Threshold violations: 22 total (2 high latency, 8 packet loss, 12 down)
   Latency: avg=2.15ms, min=1.20ms, max=5.50ms
   High Latency Events: 2
   Avg Packet Loss: 15.5%
@@ -512,6 +518,16 @@ Automatically generates and emails daily or weekly summary reports with:
 
 Configure with `summary_report_enabled`, `summary_report_schedule` (daily/weekly), and `summary_report_time` (HH:MM format).
 
+Uptime is the percentage of scheduled checks that received a reply. Regular checks stay aligned to their original schedule during outages. The monitor uses the previous check's duration to decide whether another rapid probe can fit before the next deadline. Missed intervals are never backfilled. Extra probes update live readings and graphs without changing cumulative statistics. Existing saved totals are retained because older snapshots do not distinguish extra probes.
+
+One check can exceed both the latency and packet loss thresholds. Each counts as a separate violation. Reports include ongoing incidents even when they began before the reporting window. Total downtime counts only the portion of resolved outages inside the window. Individual resolution times and their averages use the full duration. Paused targets retain their history and are excluded from live health counts.
+
+The dashboard shows when summaries are disabled. The latest generated summary shows whether email was sent, skipped, failed or is still pending. Reports loaded from disk after a restart show an unknown delivery status.
+
+### Graph history
+
+The monitor keeps up to seven weeks of graph history in memory and saves up to seven days in the state file. It shares a budget of 262,144 points equally among configured targets. When a target reaches its share, the newest half stays at full resolution and older points are sampled in fixed time buckets. Charts and exports use those retained points. Compaction never changes cumulative uptime or incident counts.
+
 ### Config Validation
 Comprehensive validation on startup checks:
 - Required fields are present
@@ -540,7 +556,13 @@ Set different timeouts for different targets:
 Prevents alert spam when targets flap up/down repeatedly. After sending an alert for a specific issue on a target, subsequent alerts for the same issue are suppressed for the cooldown period (default: 15 minutes).
 
 ### Email Rate Limiting
-Protects your Brevo email quota (300 emails/day on free tier) by limiting emails sent per hour. Uses a sliding window to track recent emails. Alerts are logged even if rate limit is reached.
+The hourly limit covers both alerts and scheduled summaries. Pending deliveries reserve capacity. Failed deliveries release it without starting a cooldown. If the limit blocks a summary, the monitor still generates the local report. With state persistence enabled, saved deliveries count toward rolling limits and cooldowns after restart.
+
+If a down notification fails because of a network error, HTTP 408, HTTP 429 or a server error, the next failed probe retries delivery. Further attempts wait at least 5 seconds, then 10 seconds, doubling up to 5 minutes. Each retry requires a fresh failed probe and available quota. Confirmed recovery cancels the retry.
+
+A snapshot taken while a down notification is being sent records it as pending. If the email provider accepts the message and the monitor crashes before saving the successful delivery, a retry can send a duplicate.
+
+When two or more targets are enabled and all are down, the monitor suppresses alerts because its own connection may have failed. A single enabled target still sends a down alert.
 
 ### Packet Loss Detection
 Monitors not just complete failures but also partial packet loss. Perfect for detecting intermittent network issues before they become critical. Configure different thresholds per target.
@@ -555,7 +577,7 @@ Intelligent DNS caching reduces DNS queries by **90%** while maintaining full DD
 - DNS names resolved once every TTL period (default: 5 minutes)
 - Cached IP used for all pings during TTL window
 - Automatic detection of DDNS IP changes
-- Resilient fallback to cached IP during DNS failures
+- During DNS failures, the last known IP remains available for 30 minutes after its TTL expires. Failed lookups do not extend that deadline.
 - Zero impact on IP-only targets
 
 **Configuration:**
@@ -621,7 +643,11 @@ Target 10: 18s → 78s → 138s → ...
 
 ### State Persistence
 
-The service automatically saves incident history to disk using an **event-driven push-to-file approach**, ensuring incidents are preserved across service restarts, updates, or system reboots.
+The monitor saves confirmed incidents, disabled targets, pending outage notifications and email delivery history when these change. A clean shutdown also saves cumulative statistics and recent graph history. An abrupt shutdown can lose changes since the last successful save.
+
+Pausing a target or restarting the service clears unfinished alert and recovery streaks. Confirmed incidents retain their start times. On resume, a previously healthy target stays pending until a fresh check completes. A check that began before a pause cannot change the target after monitoring resumes.
+
+Use a separate file for `state_file_path`. The monitor rejects paths that identify the configuration file, including links. If the existing state file is malformed or unrecognized, monitoring continues and the file is protected from overwrites. The health endpoint reports `state_file_health` as `error`. Inspect the file and restore a valid snapshot or move it aside before restarting.
 
 **How It Works (Event-Driven):**
 - 🎯 **Push on Incident**: State is saved automatically when an incident occurs (down, high latency, packet loss)
@@ -630,13 +656,7 @@ The service automatically saves incident history to disk using an **event-driven
 - 🧹 **Auto-Cleanup**: Old incidents (beyond `recent_incidents_hours`) are automatically removed
 - 💾 **Graceful Shutdown**: Final state is saved on shutdown (SIGTERM/SIGINT)
 
-**Benefits:**
-- ✅ **Immediate Persistence**: Incidents saved within seconds of occurring (not waiting for timer)
-- ✅ **Survives Restarts**: Web dashboard shows continuous incident history even after updates
-- ✅ **Survives Updates**: No data loss during `install.sh` execution
-- ✅ **Efficient**: Only writes when incidents occur (not periodic empty writes)
-- ✅ **Throttled**: Prevents excessive disk I/O during incident bursts
-- ✅ **Atomic Writes**: Uses temporary file + rename for safe writes (no corruption)
+The monitor writes a temporary file and renames it into place after the write succeeds.
 
 **Configuration:**
 ```json
@@ -650,7 +670,7 @@ The service automatically saves incident history to disk using an **event-driven
 **Example Behavior:**
 - Target goes down at 10:00:00 → State saved at 10:00:05 (within throttle window)
 - 10 more incidents occur within 3 seconds → All batched, state saved at 10:00:10
-- No incidents for 1 hour → No disk writes (efficient!)
+- No changes to incidents, delivery history or target controls for an hour → No new scheduled state writes
 - Service restart → All incidents restored from `state.json`
 
 **File Location:**
@@ -667,7 +687,7 @@ The service includes several low-overhead optimizations for maximum efficiency:
 
 **Build Optimizations:** Binary compiled with `-ldflags="-s -w" -trimpath` for 5-10% faster execution and 30% smaller size.
 
-**Raw Socket ICMP (Optional):** Configurable privileged ICMP using `CAP_NET_RAW` capability for 10-20ms faster pings. Enable with `use_raw_sockets: true` in config. Automatically falls back to unprivileged mode if capability unavailable. No root access required - uses Linux capabilities.
+**Raw socket ICMP** requires `CAP_NET_RAW`. The installer requests this capability only when `use_raw_sockets` is true. If the grant fails, install libcap or disable raw sockets and rerun the installer.
 
 **Advanced Performance Features:**
 - **Async Logging:** Non-blocking channel-based logging (90% faster, zero blocking)
@@ -676,7 +696,7 @@ The service includes several low-overhead optimizations for maximum efficiency:
 - **Worker Pool:** Fixed goroutine pool for predictable resource usage
 - **Circular Buffer:** O(1) recent incident queries vs O(n) scanning
 
-Combined, these optimizations provide 15-25% lower CPU usage with minimal memory overhead (+41KB). All optimizations are production-ready with zero functionality trade-offs.
+The installed systemd service has a 256 MiB memory limit. The graph budget covers approximately 12 MiB of measurement data on 64-bit systems. Allow additional memory for slice capacity, incident records, JSON encoding, requests and the configured Argon2 memory cost.
 
 ## Troubleshooting
 
@@ -687,7 +707,7 @@ Combined, these optimizations provide 15-25% lower CPU usage with minimal memory
    - Fix each issue in config.json
    - Common issues: invalid email format, out-of-range values, duplicate names
 
-2. **Permission denied for ping**: The service uses unprivileged ping by default. If you need privileged ping, modify the `SetPrivileged(true)` in the code.
+2. **Permission denied for ping**. The service uses unprivileged ping by default. For raw ICMP, set `use_raw_sockets` to true and rerun the installer to grant the capability.
 
 3. **Email not sending**: 
    - Verify Brevo API key is correct
@@ -733,13 +753,22 @@ Combined, these optimizations provide 15-25% lower CPU usage with minimal memory
    - **Symptom**: Service appears to start but HTTP interface is unreachable. After `systemctl restart` it works.
    - **Cause**: Service starts before the network interface (especially VPN interfaces) is fully ready.
    - **Solution**: The install script includes a network wait mechanism that:
-     - Automatically detects your `http_addr` from config.json
+     - Automatically detects your `http_listen` from config.json
      - Waits up to 60 seconds for the specific IP to be available
      - Auto-restarts every 15 seconds if binding fails
    - **Check logs**: `sudo journalctl -u ping-monitor -f` to see network wait status
    - **Manual verification**: Run `ip addr show` to verify your interface is up before service starts
 
 ### Testing
+
+Run the local regression suite from the repository root. The graph tests use Node.js and the installer tests stub system commands without installing a service.
+
+```bash
+go test -race ./...
+go vet ./...
+node --test tests/graphs.test.cjs
+bash tests/installer_test.sh
+```
 
 Test individual targets:
 ```bash
@@ -888,7 +917,9 @@ sudo ./install.sh
 - ✅ **Updates the binary** with latest code
 - ✅ **Updates dependencies** (go.mod, go.sum)
 - ✅ **Restarts the service** automatically
-- ✅ **Verifies service started** successfully
+- Checks that systemd reports the updated service as active. A failed stop, start or activity check makes the installer exit with an error.
+
+The installer and network wait script read the raw socket setting and HTTP bind address through the monitor's JSON decoder. Both single-line and multiline JSON values work.
 
 **Configuration management:**
 - Your existing `config.json` is **always preserved** during updates

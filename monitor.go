@@ -6,6 +6,7 @@ import (
 	"log"
 	"math/rand"
 	"net"
+	"net/http"
 	"os"
 	"sync"
 	"time"
@@ -27,16 +28,19 @@ type PingMonitor struct {
 	recoveryConsecutiveCount   map[string]int        // Track consecutive normal pings for recovery confirmation
 	recoveryStartedAt          map[string]time.Time  // When first successful ping during recovery was received
 	lastAlertTime             map[AlertKey]time.Time
-	emailsSentThisHour        []time.Time // Global rolling window
-	emailsSentPerTarget       map[string][]time.Time // Per-target rolling window
-	emailsSentPerAlertType    map[string][]time.Time // Per-alert-type rolling window
+	alertsSent                []sentAlert
+	alertsInFlight            map[AlertKey]bool
+	pendingDownAlerts         map[string]*downAlertRetry
 	targetStats        map[string]*TargetStats
-	statsStartTime     time.Time // Reset after each report for tracking report duration
+	statsStartTime     time.Time // Start of cumulative statistics, preserved across restarts
 	serviceStartTime   time.Time // Never reset - actual service start time
 	lastLatency        map[string]float64          // Latest ping latency in ms
 	latencyHistory     map[string][]LatencyPoint   // Historical latency data for graphs
 	lastEmailReport    string
+	lastReportDelivery string
+	lastReportGenerated time.Time
 	lastEmailReportMu  sync.RWMutex
+	httpServer         *http.Server
 	httpRateLimiter    *HTTPRateLimiter
 	sessionManager     *SessionManager
 	templates          *template.Template
@@ -47,14 +51,21 @@ type PingMonitor struct {
 	statsCache         *StatsCache      // Cached statistics for HTTP
 	incidentsBuffer    *CircularBuffer  // Circular buffer for recent incidents
 	targetLocks        map[string]*TargetLock // Per-target locks
+	stateSaveMu        sync.Mutex
+	stateInitialized   bool             // Protected by stateSaveMu
+	stateReadFailed    bool             // Protected by mu, reported by /status
+	lastSaveAttempt    time.Time
 	lastStateSave      time.Time        // Last time state was saved to disk
-	stateSavePending   bool             // Flag indicating state needs to be saved
-	criticalSavePending bool            // Flag for critical events that need immediate save
+	stateDirtySince    time.Time        // Oldest change waiting for persistence
+	confirmations      map[AlertKey]*LatencyPoint // Original sample for each pending rapid confirmation
 	allDownSuppressionActive bool      // True when suppressing due to all targets down (log only once per suppression period)
 	disabledTargets    map[string]bool // Dynamically disabled targets (key: target address)
+	pauseGeneration    map[string]uint64 // Reject results from checks started before a pause.
+	stopOnce           sync.Once
 	stopChan           chan struct{}    // Signal to stop all goroutines
 	mu                 sync.RWMutex
-	emailMu            sync.Mutex
+	lifecycleMu        sync.Mutex
+	background         sync.WaitGroup
 }
 
 // NewPingMonitor creates a new PingMonitor instance
@@ -64,62 +75,7 @@ func NewPingMonitor(config Config) *PingMonitor {
 	cfg.AddDefaultHeader("api-key", config.Email.APIKey)
 	brevoClient := brevo.NewAPIClient(cfg)
 
-	// Set defaults
-	if config.PacketLossThresholdPercent == 0 {
-		config.PacketLossThresholdPercent = 50
-	}
-	if config.HighLatencyConsecutiveCount == 0 {
-		config.HighLatencyConsecutiveCount = 1 // Default: alert immediately (backward compatible)
-	}
-	if config.PacketLossConsecutiveCount == 0 {
-		config.PacketLossConsecutiveCount = 1 // Default: alert immediately (backward compatible)
-	}
-	// Rapid confirmation defaults
-	if config.HighLatencyRapidConfirmDelaySeconds == 0 {
-		config.HighLatencyRapidConfirmDelaySeconds = 2
-	}
-	if config.HighLatencyRapidConfirmCount == 0 {
-		config.HighLatencyRapidConfirmCount = 2
-	}
-	if config.HighLatencyRapidConfirmIntervalSeconds == 0 {
-		config.HighLatencyRapidConfirmIntervalSeconds = 3
-	}
-	if config.PacketLossRapidConfirmDelaySeconds == 0 {
-		config.PacketLossRapidConfirmDelaySeconds = 2
-	}
-	if config.PacketLossRapidConfirmCount == 0 {
-		config.PacketLossRapidConfirmCount = 2
-	}
-	if config.PacketLossRapidConfirmIntervalSeconds == 0 {
-		config.PacketLossRapidConfirmIntervalSeconds = 3
-	}
-	if config.AlertStatePingIntervalSeconds == 0 {
-		config.AlertStatePingIntervalSeconds = 5 // Faster polling while in alert state
-	}
-	if config.RecoveryConfirmationCount == 0 {
-		config.RecoveryConfirmationCount = 2 // Require 2 consecutive normal pings for recovery
-	}
-	if config.AlertCooldownMinutes == 0 {
-		config.AlertCooldownMinutes = 15
-	}
-	if config.EmailRateLimitPerHour == 0 {
-		config.EmailRateLimitPerHour = 60
-	}
-	if config.EmailCriticalReservePercent == 0 {
-		config.EmailCriticalReservePercent = 30 // Reserve 30% for critical alerts by default
-	}
-	if config.EmailCriticalReservePercent > 50 {
-		config.EmailCriticalReservePercent = 50 // Cap at 50%
-	}
-	if config.EmailPerAlertTypeLimits == nil {
-		config.EmailPerAlertTypeLimits = make(map[string]int)
-	}
-	if config.MaxConcurrentPings == 0 {
-		config.MaxConcurrentPings = 10
-	}
-	if config.DefaultTimeoutSeconds == 0 {
-		config.DefaultTimeoutSeconds = 10
-	}
+	config.applyDefaults()
 
 	// Initialize target stats
 	targetStats := make(map[string]*TargetStats)
@@ -128,36 +84,6 @@ func NewPingMonitor(config Config) *PingMonitor {
 			MinLatency:   -1,
 			RecentEvents: make([]EventRecord, 0),
 		}
-	}
-
-	// Set default HTTP log lines
-	if config.HTTPLogLines == 0 {
-		config.HTTPLogLines = 20
-	}
-
-	// Set default reports keep count
-	if config.ReportsKeepCount == 0 {
-		config.ReportsKeepCount = 10
-	}
-
-	// Set default log buffer flush interval
-	if config.LogBufferFlushSeconds == 0 {
-		config.LogBufferFlushSeconds = 5
-	}
-
-	// Set default recent incidents hours
-	if config.RecentIncidentsHours == 0 {
-		config.RecentIncidentsHours = 24
-	}
-
-	// Set default DNS cache TTL
-	if config.DNSCacheTTLMinutes == 0 {
-		config.DNSCacheTTLMinutes = 5 // Default: 5 minutes
-	}
-	
-	// Set default recent events buffer size
-	if config.RecentEventsBufferSize == 0 {
-		config.RecentEventsBufferSize = 500 // Default: 500 events (24h+ of high-frequency incidents)
 	}
 
 	// Initialize DNS cache
@@ -170,26 +96,6 @@ func NewPingMonitor(config Config) *PingMonitor {
 		if err := os.MkdirAll(config.ReportsDirectory, 0755); err != nil {
 			log.Printf("⚠️  Failed to create reports directory: %v", err)
 		}
-	}
-
-	// Set auth defaults
-	if config.Argon2Memory == 0 {
-		config.Argon2Memory = 65536 // 64 MB
-	}
-	if config.Argon2Time == 0 {
-		config.Argon2Time = 3
-	}
-	if config.Argon2Threads == 0 {
-		config.Argon2Threads = 4
-	}
-	if config.SessionTimeoutMinutes == 0 {
-		config.SessionTimeoutMinutes = 60
-	}
-	if config.MaxLoginAttempts == 0 {
-		config.MaxLoginAttempts = 5
-	}
-	if config.LockoutDurationMinutes == 0 {
-		config.LockoutDurationMinutes = 15
 	}
 
 	// Initialize HTTP rate limiter
@@ -241,9 +147,9 @@ func NewPingMonitor(config Config) *PingMonitor {
 		recoveryConsecutiveCount:   make(map[string]int),
 		recoveryStartedAt:          make(map[string]time.Time),
 		lastAlertTime:             make(map[AlertKey]time.Time),
-		emailsSentThisHour:     make([]time.Time, 0),
-		emailsSentPerTarget:    make(map[string][]time.Time),
-		emailsSentPerAlertType: make(map[string][]time.Time),
+		confirmations:             make(map[AlertKey]*LatencyPoint),
+		alertsInFlight:            make(map[AlertKey]bool),
+		pendingDownAlerts:         make(map[string]*downAlertRetry),
 		targetStats:        targetStats,
 		statsStartTime:     time.Now(),
 		serviceStartTime:   time.Now(),
@@ -261,35 +167,52 @@ func NewPingMonitor(config Config) *PingMonitor {
 		incidentsBuffer:    incidentsBuffer,
 		targetLocks:        targetLocks,
 		disabledTargets:    make(map[string]bool),
+		pauseGeneration:    make(map[string]uint64),
 	}
 
+	if config.HTTPEnabled {
+		pm.httpServer = pm.newHTTPServer()
+	}
 	return pm
+}
+
+// runBackground prevents new work from racing the final shutdown snapshot.
+func (pm *PingMonitor) runBackground(task func()) {
+	pm.lifecycleMu.Lock()
+	defer pm.lifecycleMu.Unlock()
+	select {
+	case <-pm.stopChan:
+		return
+	default:
+		pm.background.Go(task)
+	}
 }
 
 // Stop gracefully stops all goroutines and saves state
 func (pm *PingMonitor) Stop() {
-	log.Printf("🛑 Stopping PingMonitor...")
-	
-	// Signal all goroutines to stop
-	select {
-	case <-pm.stopChan:
-		// Already stopped
-		return
-	default:
-		close(pm.stopChan)
+	pm.stopOnce.Do(pm.stop)
+}
+
+func (pm *PingMonitor) stop() {
+	log.Print("🛑 Stopping PingMonitor...")
+	pm.lifecycleMu.Lock()
+	close(pm.stopChan)
+	pm.lifecycleMu.Unlock()
+
+	if pm.httpServer != nil {
+		pm.stopHTTPServer()
 	}
-	
-	// Stop components
+	if pm.workerPool != nil {
+		pm.workerPool.Stop()
+	}
+	pm.background.Wait()
 	if pm.sessionManager != nil {
 		pm.sessionManager.Stop()
 	}
 	if pm.asyncLogger != nil {
 		pm.asyncLogger.Stop()
 	}
-	if pm.workerPool != nil {
-		pm.workerPool.Stop()
-	}
-	
+
 	// Save final state
 	if pm.config.StateFilePath != "" {
 		log.Printf("💾 Saving final state...")
@@ -314,40 +237,10 @@ func (pm *PingMonitor) Start() {
 
 	pm.logStartupInfo()
 
-	// Start summary report scheduler if enabled
-	if pm.config.SummaryReportEnabled {
-		pm.startSummaryReportScheduler()
-	}
-
-	// Start stats cleanup scheduler (runs every hour to clean up old data)
-	pm.startStatsCleanupScheduler()
-
-	// Start HTTP server if enabled
-	if pm.config.HTTPEnabled {
-		msg := "   • HTTP Server: " + pm.config.HTTPListen
-		log.Printf(msg)
-		pm.addLog(msg)
-		pm.startHTTPServer()
-	}
-
-	// Start DNS cache cleanup goroutine
-	go func() {
-		ticker := time.NewTicker(30 * time.Minute) // Cleanup every 30 minutes
-		defer ticker.Stop()
-		for {
-			select {
-			case <-ticker.C:
-				pm.dnsCache.CleanupExpired()
-			case <-pm.stopChan:
-				return
-			}
-		}
-	}()
-
 	// Load previous report if available
 	if pm.config.ReportsDirectory != "" {
 		msg := "   • Reports Directory: " + pm.config.ReportsDirectory
-		log.Printf(msg)
+		log.Print(msg)
 		pm.addLog(msg)
 		pm.loadLatestReport()
 	}
@@ -360,72 +253,66 @@ func (pm *PingMonitor) Start() {
 		}
 	}
 
+	select {
+	case <-pm.stopChan:
+		pm.Stop() // Wait for the shutdown in progress before returning to main.
+		return
+	default:
+	}
+
+	// Start summary report scheduler if enabled
+	if pm.config.SummaryReportEnabled {
+		pm.startSummaryReportScheduler()
+	}
+
+	// Start stats cleanup scheduler (runs every hour to clean up old data)
+	pm.startStatsCleanupScheduler()
+
+	// Start HTTP server if enabled
+	if pm.config.HTTPEnabled {
+		msg := "   • HTTP Server: " + pm.config.HTTPListen
+		log.Print(msg)
+		pm.addLog(msg)
+		pm.startHTTPServer()
+	}
+
+	// Start DNS cache cleanup goroutine
+	pm.runBackground(func() {
+		ticker := time.NewTicker(30 * time.Minute) // Cleanup every 30 minutes
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				pm.dnsCache.CleanupExpired()
+			case <-pm.stopChan:
+				return
+			}
+		}
+	})
+
 	// Start event-driven state saver goroutine with throttling
 	// Only saves when incidents occur, but throttles to avoid excessive writes
-	// Critical events (DOWN state changes) are saved immediately
 	if pm.config.StateFilePath != "" {
 		throttleSeconds := pm.config.StateSaveIntervalSeconds
 		if throttleSeconds <= 0 {
 			throttleSeconds = 5 // Default: max 1 save per 5 seconds
 		}
 		
-		go func() {
+		pm.runBackground(func() {
 			ticker := time.NewTicker(1 * time.Second) // Check every second
 			defer ticker.Stop()
 			
 			for {
 				select {
 				case <-ticker.C:
-					pm.mu.Lock()
-					needsSave := pm.stateSavePending
-					criticalSave := pm.criticalSavePending
-					
-					// Critical events get priority but still throttle during flapping storms
-					// (mass down/up can trigger 10+ saves/sec → OOM; limit to 1 per throttle window)
-					if criticalSave {
-						timeSinceLastSave := time.Since(pm.lastStateSave).Seconds()
-						if timeSinceLastSave >= float64(throttleSeconds) {
-							pm.stateSavePending = false
-							pm.criticalSavePending = false
-							pm.lastStateSave = time.Now()
-							pm.mu.Unlock()
-							
-							if err := pm.saveState(); err != nil {
-								log.Printf("⚠️ Failed to save critical state: %v", err)
-							} else {
-								log.Printf("💾 Critical state saved (alert state change)")
-							}
-						} else {
-							// Keep criticalSavePending so we save when throttle allows
-							pm.mu.Unlock()
-						}
-						continue
+					if err := pm.savePendingState(time.Duration(throttleSeconds) * time.Second); err != nil {
+						log.Printf("⚠️ Failed to save state, will retry: %v", err)
 					}
-					
-					// Check throttle: only save if enough time has passed since last save
-					if needsSave {
-						timeSinceLastSave := time.Since(pm.lastStateSave).Seconds()
-						if timeSinceLastSave >= float64(throttleSeconds) {
-							pm.stateSavePending = false
-							pm.lastStateSave = time.Now()
-							pm.mu.Unlock()
-							
-							// Save state (outside lock to avoid blocking)
-							if err := pm.saveState(); err != nil {
-								log.Printf("⚠️ Failed to save state: %v", err)
-							}
-						} else {
-							pm.mu.Unlock()
-						}
-					} else {
-						pm.mu.Unlock()
-					}
-				
 				case <-pm.stopChan:
 					return
 				}
 			}
-		}()
+		})
 		
 		log.Printf("💾 State persistence enabled: %s (event-driven, throttle: %ds)", 
 			pm.config.StateFilePath, throttleSeconds)
@@ -467,84 +354,78 @@ func (pm *PingMonitor) Start() {
 	for i, target := range targets {
 		initialDelay := time.Duration(i) * delayBetweenTargets
 
-		go func(t Target, delay time.Duration) {
+		pm.runBackground(func() {
 			defer func() {
 				if r := recover(); r != nil {
-					log.Printf("🆘 Monitoring goroutine for %s panicked: %v", formatTargetInfo(t), r)
-					// Restart the goroutine
-					go pm.startMonitoringLoop(t, delay, intervalSeconds)
+					log.Printf("🆘 Monitoring goroutine for %s panicked: %v", formatTargetInfo(target), r)
+					pm.startMonitoringLoop(target, initialDelay, intervalSeconds)
 				}
 			}()
-
-			pm.startMonitoringLoop(t, delay, intervalSeconds)
-		}(target, initialDelay)
+			pm.startMonitoringLoop(target, initialDelay, intervalSeconds)
+		})
 	}
 
 	log.Printf("✅ All monitoring goroutines started")
 	pm.addLog("✅ All monitoring goroutines started")
 
-	// Keep main goroutine running
-	select {}
+	// Wait for shutdown, including the final state write.
+	<-pm.stopChan
+	pm.Stop()
 }
 
 // startMonitoringLoop runs the monitoring loop for a single target
 func (pm *PingMonitor) startMonitoringLoop(t Target, delay time.Duration, interval time.Duration) {
-	time.Sleep(delay)
-	
-	// Check if target is disabled before initial ping
-	pm.mu.RLock()
-	isDisabled := pm.disabledTargets[t.TargetAddr]
-	pm.mu.RUnlock()
-	
-	if !isDisabled {
-		// Cache time.Now() once per cycle and pass it down
-		now := time.Now()
-		pm.monitorTarget(t, now, true) // Initial ping counts in stats
+	select {
+	case <-time.After(delay):
+	case <-pm.stopChan:
+		return
 	}
 
 	alertInterval := time.Duration(pm.config.AlertStatePingIntervalSeconds) * time.Second
-	wasInAlertState := false
-
-	for {
-		// Check if target is in alert state
-		pm.mu.RLock()
-		inAlertState := pm.downTargets[t.TargetAddr] || pm.slowTargets[t.TargetAddr] || pm.packetLossTargets[t.TargetAddr]
-		pm.mu.RUnlock()
-
-		// Determine which interval to use
-		var waitDuration time.Duration
-		var updateStats bool
-		if inAlertState && alertInterval < interval {
-			waitDuration = alertInterval
-			updateStats = false // Don't count rapid polling pings in stats
-			if !wasInAlertState {
-				log.Printf("⚡ %s entering rapid polling mode (%ds interval, stats paused)", t.Name, pm.config.AlertStatePingIntervalSeconds)
-			}
-		} else {
-			waitDuration = interval
-			updateStats = true // Normal interval pings count in stats
-			if wasInAlertState {
-				log.Printf("⏱️  %s returning to normal polling mode (%ds interval)", t.Name, pm.config.PingIntervalSeconds)
-			}
+	wasRapid := false
+	runProbeSchedule(pm.stopChan, interval, alertInterval, func(scheduled bool) bool {
+		if !pm.monitoringEnabled(t) {
+			wasRapid = false
+			return false
 		}
-		wasInAlertState = inAlertState
+		pm.monitorTarget(t, scheduled)
+		pm.mu.RLock()
+		addr := t.TargetAddr
+		rapid := alertInterval < interval && !pm.disabledTargets[addr] &&
+			(pm.downTargets[addr] || pm.slowTargets[addr] || pm.packetLossTargets[addr])
+		pm.mu.RUnlock()
+		if rapid && !wasRapid {
+			log.Printf("⚡ %s entering rapid polling mode (%ds interval)", t.Name, pm.config.AlertStatePingIntervalSeconds)
+		} else if !rapid && wasRapid {
+			log.Printf("⏱️  %s returning to normal polling mode (%ds interval)", t.Name, pm.config.PingIntervalSeconds)
+		}
+		wasRapid = rapid
+		return rapid
+	})
+}
 
-		// Wait for the interval or stop signal
+// runProbeSchedule keeps scheduled samples aligned to the first start. The
+// callback returns whether the target needs extra probes between samples.
+func runProbeSchedule(stop <-chan struct{}, interval, rapidInterval time.Duration, probe func(bool) bool) {
+	next := time.Now()
+	for {
+		start := time.Now()
+		scheduled := !start.Before(next)
+		if scheduled {
+			// Skip elapsed slots after a long stall instead of replaying them.
+			next = start.Add(interval - start.Sub(next)%interval)
+		}
+		rapid := probe(scheduled)
+		elapsed := time.Since(start)
+		wait := time.Until(next)
+		// Leave room for another check of the observed duration. A slow
+		// rapid probe must not push every subsequent sample further back.
+		if rapid && wait > rapidInterval && wait-rapidInterval > elapsed {
+			wait = rapidInterval
+		}
 		select {
-		case <-time.After(waitDuration):
-			// Check if target is disabled before monitoring
-			pm.mu.RLock()
-			isDisabled := pm.disabledTargets[t.TargetAddr]
-			pm.mu.RUnlock()
-			
-			if isDisabled {
-				// Target is disabled, skip monitoring but continue loop
-				continue
-			}
-			
-			now := time.Now()
-			pm.monitorTarget(t, now, updateStats)
-		case <-pm.stopChan:
+		case <-time.After(wait):
+		case <-stop:
 			return
 		}
 	}
@@ -576,7 +457,7 @@ func (pm *PingMonitor) logStartupInfo() {
 
 	if pm.config.SummaryReportEnabled {
 		msg := "   • Summary Reports: " + pm.config.SummaryReportSchedule + " at " + pm.config.SummaryReportTime
-		log.Printf(msg)
+		log.Print(msg)
 		pm.addLog(msg)
 	}
 }
@@ -611,9 +492,9 @@ func (pm *PingMonitor) getPacketLossThreshold(target Target) int {
 	return 50
 }
 
-// getReportTime returns the current time adjusted by the configured offset
+// getReportTime uses the configured UTC offset regardless of the host time zone.
 func (pm *PingMonitor) getReportTime() time.Time {
-	return time.Now().Add(time.Duration(pm.config.ReportTimeOffsetHours) * time.Hour)
+	return time.Now().In(pm.config.reportLocation())
 }
 
 // preResolveDNSTargets pre-resolves all DNS targets in parallel on startup

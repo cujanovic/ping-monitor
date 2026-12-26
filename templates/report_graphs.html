@@ -4,10 +4,9 @@
 	<title>Ping Monitor - Latency Graphs</title>
 	<meta name="viewport" content="width=device-width, initial-scale=1">
 	<link rel="icon" type="image/svg+xml" href="/static/favicon.svg">
-	<script src="/static/chart.min.js"></script>
+	<script src="/static/chart.min.js?v=4.6.4"></script>
 	<script src="/static/chartjs-adapter-date-fns.min.js"></script>
-	<script src="/static/hammer.min.js"></script>
-	<script src="/static/chartjs-plugin-zoom.min.js"></script>
+	<script src="/static/chartjs-plugin-zoom.min.js?v=3.0.2"></script>
 	<style>
 		html {
 			background: #181d36;
@@ -382,6 +381,7 @@
 			<button id="exportJSONBtn" style="background: #667eea;">📥 Export JSON</button>
 		</div>
 		<div id="matchInfo" style="color: #b0b0b0; font-size: 12px; margin-top: -20px; margin-bottom: 20px; display: none;"></div>
+		<div id="historyError" role="alert" hidden style="color: #f6ad55; margin-bottom: 20px;"></div>
 		
 		<div class="stats-grid" id="statsGrid">
 			<div class="stat-card">
@@ -484,7 +484,9 @@
 		
 		<div class="info-box">
 			<span class="icon">ℹ️</span>
-			Data is collected every {{.Interval}} seconds. Graphs store up to 7 weeks of historical data.
+			Graphs include checks every {{.Interval}} seconds and extra probes during incidents.
+			Dashboard uptime uses only scheduled checks. Graphs retain up to 7 weeks of data.
+			Older history may be sampled to limit memory use.
 			Service running since {{.ServiceStartTime}}.<br>
 			<span class="icon">🔍</span>
 			<strong>Zoom:</strong> Scroll to zoom horizontally on time-based charts. Click and drag to pan. Double-click to reset zoom.

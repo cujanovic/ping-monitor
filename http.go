@@ -1,14 +1,16 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
-	"sort"
 	"strings"
 	"time"
 )
@@ -148,159 +150,175 @@ func (pm *PingMonitor) handle404(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+// A paused target retains its previous state internally. The health endpoint
+// and HTML pages should show exactly the same live status.
+type targetStatus struct {
+	IsDisabled    bool
+	IsPending     bool
+	IsDown        bool
+	IsSlow        bool
+	HasPacketLoss bool
+}
+
+func (pm *PingMonitor) targetStatusLocked(addr string) targetStatus {
+	if pm.disabledTargets[addr] {
+		return targetStatus{IsDisabled: true}
+	}
+	if pm.downTargets[addr] {
+		return targetStatus{IsDown: true}
+	}
+	status := targetStatus{IsSlow: pm.slowTargets[addr], HasPacketLoss: pm.packetLossTargets[addr]}
+	// A restored incident remains confirmed. Otherwise require a successful
+	// probe in this process before presenting the target as healthy.
+	_, measured := pm.lastLatency[addr]
+	status.IsPending = !measured && !status.IsSlow && !status.HasPacketLoss
+	return status
+}
+
+func (counts *StatusTargets) add(status targetStatus) {
+	counts.Total++
+	switch {
+	case status.IsDisabled:
+		counts.Disabled++
+	case status.IsPending:
+		counts.Pending++
+	case status.IsDown:
+		counts.Down++
+		counts.Critical++
+	case status.IsSlow || status.HasPacketLoss:
+		counts.Issues++
+		if status.IsSlow {
+			counts.Slow++
+		}
+		if status.HasPacketLoss {
+			counts.PacketLoss++
+		}
+	default:
+		counts.Healthy++
+	}
+}
+
+type dashboardTarget struct {
+	targetStatus
+	Name              string
+	Address           string
+	Label             string
+	LatencyMs         float64
+	FailedChecks      int64
+	HighLatencyChecks int64
+	PacketLossChecks  int64
+	TotalViolations   int64
+}
+
+type dashboardData struct {
+	Current          StatusTargets
+	EnabledCount     int
+	Targets          []dashboardTarget
+	HealthyTargets   []dashboardTarget
+	IssueTargets     []dashboardTarget
+	CriticalTargets  []dashboardTarget
+	AvgUptime        float64
+	TotalChecks      int64
+	SuccessfulChecks int64
+	SuccessRate      float64
+	RecentIncidents  []reportIncident
+	IncidentsHours   int
+	IncidentsSummary map[string]interface{}
+	Timestamp        string
+	StatsStartTime   string
+	ServiceStartTime string
+}
+
+func (pm *PingMonitor) dashboard() dashboardData {
+	var data dashboardData
+	data.Targets = make([]dashboardTarget, len(pm.config.Targets))
+	pm.mu.RLock()
+	snapshot := pm.reportSnapshotLocked()
+	for i, t := range pm.config.Targets {
+		data.Targets[i] = dashboardTarget{
+			targetStatus: pm.targetStatusLocked(t.TargetAddr),
+			Name:         t.Name,
+			Address:      t.TargetAddr,
+			LatencyMs:    pm.lastLatency[t.TargetAddr],
+		}
+	}
+	pm.mu.RUnlock()
+
+	// Keep past measurements and incidents when a target is paused. Only
+	// current status and the number being monitored depend on the pause.
+	var totalUptime float64
+	for i := range data.Targets {
+		target := &data.Targets[i]
+		target.Label = getTargetLabel(target.Address)
+		data.Current.add(target.targetStatus)
+		stats := snapshot.targetStats[target.Address]
+		if stats == nil {
+			continue
+		}
+		target.FailedChecks = stats.FailedChecks
+		target.HighLatencyChecks = stats.HighLatencyCount
+		target.PacketLossChecks = stats.PacketLossEvents
+		target.TotalViolations = stats.FailedChecks + stats.HighLatencyCount + stats.PacketLossEvents
+		if stats.TotalChecks == 0 {
+			continue
+		}
+		uptime := float64(stats.SuccessfulChecks) / float64(stats.TotalChecks) * 100
+		data.TotalChecks += stats.TotalChecks
+		data.SuccessfulChecks += stats.SuccessfulChecks
+		totalUptime += uptime
+		switch {
+		case uptime >= 99:
+			data.HealthyTargets = append(data.HealthyTargets, *target)
+		case uptime >= 95:
+			data.IssueTargets = append(data.IssueTargets, *target)
+		default:
+			data.CriticalTargets = append(data.CriticalTargets, *target)
+		}
+	}
+	data.EnabledCount = data.Current.Total - data.Current.Disabled
+	if measured := len(data.HealthyTargets) + len(data.IssueTargets) + len(data.CriticalTargets); measured > 0 {
+		data.AvgUptime = totalUptime / float64(measured)
+		data.SuccessRate = float64(data.SuccessfulChecks) / float64(data.TotalChecks) * 100
+	}
+	data.RecentIncidents = snapshot.getRecentIncidents()
+	data.IncidentsHours = snapshot.config.RecentIncidentsHours
+	data.IncidentsSummary = snapshot.summarizeIncidents(data.RecentIncidents)
+	zone := snapshot.config.reportLocation()
+	data.Timestamp = snapshot.now.In(zone).Format("2006-01-02 15:04:05")
+	data.StatsStartTime = snapshot.statsStartTime.In(zone).Format("Jan 2 15:04")
+	data.ServiceStartTime = pm.serviceStartTime.In(zone).Format("Jan 2 15:04")
+	return data
+}
+
+func (c Config) reportScheduleLabel() string {
+	if !c.SummaryReportEnabled {
+		return "Disabled"
+	}
+	return fmt.Sprintf("%s at %s (UTC%+d)", strings.Title(c.SummaryReportSchedule), c.SummaryReportTime, c.ReportTimeOffsetHours)
+}
+
 // handleRoot handles the root endpoint
 func (pm *PingMonitor) handleRoot(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path != "/" {
 		pm.handle404(w, r)
 		return
 	}
-	
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	
-	uptime := time.Since(pm.serviceStartTime) // Use serviceStartTime for actual uptime
-	schedule := fmt.Sprintf("%s at %s", strings.Title(pm.config.SummaryReportSchedule), pm.config.SummaryReportTime)
-	
-	// Build targets list with status
-	type TargetInfo struct {
-		Name              string
-		Address           string
-		Label             string
-		IsDown            bool
-		IsSlow            bool
-		HasPacketLoss     bool
-		IsDisabled        bool   // Whether target is dynamically disabled
-		LatencyMs         float64 // Latest ping latency in ms
-		FailedChecks      int64   // Total down checks
-		HighLatencyChecks int64   // Total high latency checks
-		PacketLossChecks  int64   // Total packet loss checks
-		TotalFailedChecks int64   // Sum of all failed checks
-	}
-	
-	pm.mu.RLock()
-	targets := make([]TargetInfo, len(pm.config.Targets))
-	var totalChecks, successfulChecks int64
-	var totalUptime float64
-	healthyTargets := make([]TargetInfo, 0, len(pm.config.Targets))
-	issueTargets := make([]TargetInfo, 0)
-	criticalTargets := make([]TargetInfo, 0)
-	statsStartTime := pm.statsStartTime
-	
-	for i, target := range pm.config.Targets {
-		stats := pm.targetStats[target.TargetAddr]
-		failedChecks := int64(0)
-		highLatencyChecks := int64(0)
-		packetLossChecks := int64(0)
-		totalChecksTarget := int64(0)
-		successfulChecksTarget := int64(0)
-		
-		if stats != nil {
-			failedChecks = stats.FailedChecks
-			highLatencyChecks = stats.HighLatencyCount
-			packetLossChecks = stats.PacketLossEvents
-			totalChecksTarget = stats.TotalChecks
-			successfulChecksTarget = stats.SuccessfulChecks
-		}
-		
-		targetInfo := TargetInfo{
-			Name:              target.Name,
-			Address:           target.TargetAddr,
-			Label:             getTargetLabel(target.TargetAddr),
-			IsDown:            pm.downTargets[target.TargetAddr],
-			IsSlow:            pm.slowTargets[target.TargetAddr],
-			HasPacketLoss:     pm.packetLossTargets[target.TargetAddr],
-			IsDisabled:        pm.disabledTargets[target.TargetAddr],
-			LatencyMs:         pm.lastLatency[target.TargetAddr],
-			FailedChecks:      failedChecks,
-			HighLatencyChecks: highLatencyChecks,
-			PacketLossChecks:  packetLossChecks,
-			TotalFailedChecks: failedChecks + highLatencyChecks + packetLossChecks,
-		}
-		targets[i] = targetInfo
-		
-		// Calculate health statistics while we have the lock
-		if totalChecksTarget > 0 {
-			uptimePercent := (float64(successfulChecksTarget) / float64(totalChecksTarget)) * 100
-			totalChecks += totalChecksTarget
-			successfulChecks += successfulChecksTarget
-			totalUptime += uptimePercent
-			
-			if uptimePercent >= 99.0 {
-				healthyTargets = append(healthyTargets, targetInfo)
-			} else if uptimePercent >= 95.0 {
-				issueTargets = append(issueTargets, targetInfo)
-			} else {
-				criticalTargets = append(criticalTargets, targetInfo)
-			}
-		}
-	}
-	pm.mu.RUnlock()
-	
-	// Get recent incidents
-	incidents := pm.getRecentIncidents()
-	summary := pm.getIncidentsSummary(pm.config.RecentIncidentsHours)
-	
-	// Calculate final statistics
-	avgUptime := 0.0
-	if len(pm.config.Targets) > 0 {
-		avgUptime = totalUptime / float64(len(pm.config.Targets))
-	}
-	successRate := 0.0
-	if totalChecks > 0 {
-		successRate = (float64(successfulChecks) / float64(totalChecks)) * 100
-	}
-	
+
 	data := struct {
-		TargetCount      int
-		Uptime           string
-		Interval         int
-		Schedule         string
-		Timestamp        string
-		Targets          []TargetInfo
-		AuthEnabled      bool
-		RecentIncidents  []struct {
-			TargetName    string
-			TargetAddress string
-			Timestamp     string
-			EventType     string
-			Description   string
-			IsResolved    bool
-			Duration      string
-			Value         float64
-			Threshold     float64
-		}
-		IncidentsHours     int
-		IncidentsSummary   map[string]interface{}
-		HealthyTargets     []TargetInfo
-		IssueTargets       []TargetInfo
-		CriticalTargets    []TargetInfo
-		AvgUptime          float64
-		TotalChecks        int64
-		SuccessfulChecks   int64
-		SuccessRate        float64
-		StatsStartTime     string
-		ServiceStartTime   string
+		dashboardData
+		Uptime      string
+		Interval    int
+		Schedule    string
+		AuthEnabled bool
 	}{
-		TargetCount:      len(pm.config.Targets),
-		Uptime:           formatDuration(uptime),
-		Interval:         pm.config.PingIntervalSeconds,
-		Schedule:         schedule,
-		Timestamp:        pm.getReportTime().Format("2006-01-02 15:04:05"),
-		Targets:          targets,
-		AuthEnabled:      pm.config.AuthEnabled,
-		RecentIncidents:  incidents,
-		IncidentsHours:   pm.config.RecentIncidentsHours,
-		IncidentsSummary: summary,
-		HealthyTargets:   healthyTargets,
-		IssueTargets:     issueTargets,
-		CriticalTargets:  criticalTargets,
-		AvgUptime:        avgUptime,
-		TotalChecks:      totalChecks,
-		SuccessfulChecks: successfulChecks,
-		SuccessRate:      successRate,
-		StatsStartTime:   statsStartTime.Format("Jan 2 15:04"),
-		ServiceStartTime: pm.serviceStartTime.Format("Jan 2 15:04"),
+		dashboardData: pm.dashboard(),
+		Uptime:        formatDuration(time.Since(pm.serviceStartTime)),
+		Interval:      pm.config.PingIntervalSeconds,
+		Schedule:      pm.config.reportScheduleLabel(),
+		AuthEnabled:   pm.config.AuthEnabled,
 	}
-	
+
 	if err := pm.templates.ExecuteTemplate(w, "root.html", data); err != nil {
 		LogError("Template error", "template", "root.html", "error", err)
 		http.Error(w, "Template error", http.StatusInternalServerError)
@@ -310,35 +328,37 @@ func (pm *PingMonitor) handleRoot(w http.ResponseWriter, r *http.Request) {
 
 // StatusResponse represents the health status response
 type StatusResponse struct {
-	Status          string                 `json:"status"`           // "healthy", "degraded", "unhealthy"
-	ServiceUptime   string                 `json:"service_uptime"`  // Human-readable uptime
-	ServiceUptimeSeconds float64           `json:"service_uptime_seconds"`
-	Targets         StatusTargets          `json:"targets"`
-	LastStateSave   *string                `json:"last_state_save,omitempty"` // ISO 8601 timestamp
-	StateFileHealth string                 `json:"state_file_health"` // "ok", "missing", "stale", "error"
-	Timestamp       string                 `json:"timestamp"` // ISO 8601 timestamp
+	Status               string        `json:"status"`         // "pending", "healthy", "degraded", "unhealthy"
+	ServiceUptime        string        `json:"service_uptime"` // Human-readable uptime
+	ServiceUptimeSeconds float64       `json:"service_uptime_seconds"`
+	Targets              StatusTargets `json:"targets"`
+	LastStateSave        *string       `json:"last_state_save,omitempty"` // ISO 8601 timestamp
+	StateFileHealth      string        `json:"state_file_health"`         // "ok", "missing", "stale", "error"
+	Timestamp            string        `json:"timestamp"`                 // ISO 8601 timestamp
 }
 
 // StatusTargets contains target-related health information
 type StatusTargets struct {
-	Total      int                    `json:"total"`
-	Healthy    int                    `json:"healthy"`
-	Issues     int                    `json:"issues"`
-	Critical   int                    `json:"critical"`
-	Down       int                    `json:"down"`
-	Slow       int                    `json:"slow"`
-	PacketLoss int                    `json:"packet_loss"`
-	Details    []StatusTargetDetail    `json:"details,omitempty"` // Only included if ?details=true
+	Total      int                  `json:"total"`
+	Healthy    int                  `json:"healthy"`
+	Pending    int                  `json:"pending"`
+	Disabled   int                  `json:"disabled"`
+	Issues     int                  `json:"issues"`
+	Critical   int                  `json:"critical"`
+	Down       int                  `json:"down"`
+	Slow       int                  `json:"slow"`
+	PacketLoss int                  `json:"packet_loss"`
+	Details    []StatusTargetDetail `json:"details,omitempty"` // Only included if ?details=true
 }
 
 // StatusTargetDetail contains detailed information about a target
 type StatusTargetDetail struct {
-	Name          string  `json:"name"`
-	Address       string  `json:"address"`
-	Status        string  `json:"status"` // "healthy", "down", "slow", "packet_loss", "multiple"
-	LastLatencyMs float64 `json:"last_latency_ms,omitempty"`
-	LastSeen      *string `json:"last_seen,omitempty"` // ISO 8601 timestamp
-	UptimePercent float64 `json:"uptime_percent,omitempty"`
+	Name          string   `json:"name"`
+	Address       string   `json:"address"`
+	Status        string   `json:"status"` // "pending", "healthy", "disabled", "down", "slow", "packet_loss", "multiple"
+	LastLatencyMs float64  `json:"last_latency_ms,omitempty"`
+	LastSeen      *string  `json:"last_seen,omitempty"` // ISO 8601 timestamp
+	UptimePercent *float64 `json:"uptime_percent,omitempty"`
 }
 
 // handleStatus handles the status endpoint
@@ -346,6 +366,11 @@ func (pm *PingMonitor) handleStatus(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	
 	includeDetails := r.URL.Query().Get("details") == "true"
+	if includeDetails && pm.config.AuthEnabled {
+		w.Header().Set("Cache-Control", "private, no-store")
+		cookie, err := r.Cookie("ping_monitor_session")
+		includeDetails = err == nil && pm.sessionManager.ValidateSession(cookie.Value)
+	}
 	
 	// Calculate service uptime
 	uptime := time.Since(pm.serviceStartTime)
@@ -353,53 +378,34 @@ func (pm *PingMonitor) handleStatus(w http.ResponseWriter, r *http.Request) {
 	
 	// Get target statistics
 	pm.mu.RLock()
-	downCount := 0
-	slowCount := 0
-	packetLossCount := 0
-	healthyCount := 0
-	issueCount := 0
-	criticalCount := 0
-	
-	targetDetails := make([]StatusTargetDetail, 0, len(pm.config.Targets))
-	
+	var counts StatusTargets
+	if includeDetails {
+		counts.Details = make([]StatusTargetDetail, 0, len(pm.config.Targets))
+	}
 	for _, target := range pm.config.Targets {
-		isDown := pm.downTargets[target.TargetAddr]
-		isSlow := pm.slowTargets[target.TargetAddr]
-		hasPacketLoss := pm.packetLossTargets[target.TargetAddr]
-		
-		// Count by status
-		if isDown {
-			downCount++
-			criticalCount++
-		} else if isSlow || hasPacketLoss {
-			if isSlow {
-				slowCount++
-			}
-			if hasPacketLoss {
-				packetLossCount++
-			}
-			issueCount++
-		} else {
-			healthyCount++
-		}
-		
-		// Build details if requested
+		live := pm.targetStatusLocked(target.TargetAddr)
+		counts.add(live)
 		if includeDetails {
 			status := "healthy"
-			if isDown {
+			switch {
+			case live.IsDisabled:
+				status = "disabled"
+			case live.IsPending:
+				status = "pending"
+			case live.IsDown:
 				status = "down"
-			} else if isSlow && hasPacketLoss {
+			case live.IsSlow && live.HasPacketLoss:
 				status = "multiple"
-			} else if isSlow {
+			case live.IsSlow:
 				status = "slow"
-			} else if hasPacketLoss {
+			case live.HasPacketLoss:
 				status = "packet_loss"
 			}
-			
+
 			detail := StatusTargetDetail{
 				Name:          target.Name,
 				Address:       target.TargetAddr,
-				Status:         status,
+				Status:        status,
 				LastLatencyMs: pm.lastLatency[target.TargetAddr],
 			}
 			
@@ -410,15 +416,18 @@ func (pm *PingMonitor) handleStatus(w http.ResponseWriter, r *http.Request) {
 					detail.LastSeen = &lastSeenStr
 				}
 				if stats.TotalChecks > 0 {
-					detail.UptimePercent = (float64(stats.SuccessfulChecks) / float64(stats.TotalChecks)) * 100
+					uptime := float64(stats.SuccessfulChecks) / float64(stats.TotalChecks) * 100
+					detail.UptimePercent = &uptime
 				}
 			}
 			
-			targetDetails = append(targetDetails, detail)
+			counts.Details = append(counts.Details, detail)
 		}
 	}
 	
 	lastStateSave := pm.lastStateSave
+	dirtySince := pm.stateDirtySince
+	stateReadFailed := pm.stateReadFailed
 	pm.mu.RUnlock()
 	
 	// Check state file health
@@ -432,21 +441,18 @@ func (pm *PingMonitor) handleStatus(w http.ResponseWriter, r *http.Request) {
 				stateFileHealth = "error"
 			}
 		} else {
-			// Check if state file is stale (not saved in last 5 minutes)
-			if !lastStateSave.IsZero() {
-				if time.Since(lastStateSave) > 5*time.Minute {
-					stateFileHealth = "stale"
-				}
-				formatted := lastStateSave.Format(time.RFC3339)
-				lastStateSaveStr = &formatted
-			} else {
-				// Use file modification time as fallback
-				if time.Since(info.ModTime()) > 5*time.Minute {
-					stateFileHealth = "stale"
-				}
-				formatted := info.ModTime().Format(time.RFC3339)
-				lastStateSaveStr = &formatted
+			// Saves are event-driven. An old file is normal when nothing changed.
+			if lastStateSave.IsZero() {
+				lastStateSave = info.ModTime()
 			}
+			staleAfter := max(5*time.Minute, time.Duration(pm.config.StateSaveIntervalSeconds)*time.Second+time.Second)
+			if stateReadFailed {
+				stateFileHealth = "error"
+			} else if !dirtySince.IsZero() && time.Since(dirtySince) > staleAfter {
+				stateFileHealth = "stale"
+			}
+			formatted := lastStateSave.Format(time.RFC3339)
+			lastStateSaveStr = &formatted
 		}
 	} else {
 		stateFileHealth = "disabled"
@@ -454,26 +460,19 @@ func (pm *PingMonitor) handleStatus(w http.ResponseWriter, r *http.Request) {
 	
 	// Determine overall status
 	overallStatus := "healthy"
-	if criticalCount > 0 {
+	if counts.Critical > 0 {
 		overallStatus = "unhealthy"
-	} else if issueCount > 0 {
+	} else if counts.Issues > 0 {
 		overallStatus = "degraded"
+	} else if counts.Pending > 0 {
+		overallStatus = "pending"
 	}
 	
 	response := StatusResponse{
 		Status:            overallStatus,
 		ServiceUptime:     formatDuration(uptime),
 		ServiceUptimeSeconds: uptimeSeconds,
-		Targets: StatusTargets{
-			Total:      len(pm.config.Targets),
-			Healthy:    healthyCount,
-			Issues:     issueCount,
-			Critical:   criticalCount,
-			Down:       downCount,
-			Slow:       slowCount,
-			PacketLoss: packetLossCount,
-			Details:    targetDetails,
-		},
+		Targets:              counts,
 		LastStateSave:   lastStateSaveStr,
 		StateFileHealth: stateFileHealth,
 		Timestamp:       time.Now().Format(time.RFC3339),
@@ -481,10 +480,8 @@ func (pm *PingMonitor) handleStatus(w http.ResponseWriter, r *http.Request) {
 	
 	// Set HTTP status code based on health
 	statusCode := http.StatusOK
-	if overallStatus == "unhealthy" {
+	if overallStatus == "unhealthy" || (overallStatus == "pending" && counts.Healthy == 0) {
 		statusCode = http.StatusServiceUnavailable
-	} else if overallStatus == "degraded" {
-		statusCode = http.StatusOK // Still OK but degraded
 	}
 	w.WriteHeader(statusCode)
 	
@@ -621,194 +618,38 @@ func (pm *PingMonitor) handleReports(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
+type reportLog struct {
+	Timestamp string
+	Message   string
+}
+
+type currentReport struct {
+	dashboardData
+	LogCount int
+	Logs     []reportLog
+}
+
+func (pm *PingMonitor) currentReport() currentReport {
+	logs := pm.getRecentLogs()
+	data := currentReport{
+		dashboardData: pm.dashboard(),
+		LogCount:      pm.config.HTTPLogLines,
+		Logs:          make([]reportLog, len(logs)),
+	}
+	zone := pm.config.reportLocation()
+	for i, entry := range logs {
+		data.Logs[i] = reportLog{
+			Timestamp: entry.Timestamp.In(zone).Format("2006-01-02 15:04:05"),
+			Message:   entry.Message,
+		}
+	}
+	return data
+}
+
 // handleReportNow handles the current state report
 func (pm *PingMonitor) handleReportNow(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	
-	logs := pm.getRecentLogs()
-	
-	pm.mu.RLock()
-	downCount := len(pm.downTargets)
-	slowCount := len(pm.slowTargets)
-	packetLossCount := len(pm.packetLossTargets)
-	pm.mu.RUnlock()
-	
-	getClass := func(count int) string {
-		if count > 0 {
-			return "status-error"
-		}
-		return "status-good"
-	}
-	
-	getWarningClass := func(count int) string {
-		if count > 0 {
-			return "status-warning"
-		}
-		return "status-good"
-	}
-	
-	type FormattedLog struct {
-		Timestamp string
-		Message   string
-	}
-	formattedLogs := make([]FormattedLog, len(logs))
-	for i, log := range logs {
-		formattedLogs[i] = FormattedLog{
-			Timestamp: log.Timestamp.Format("2006-01-02 15:04:05"),
-			Message:   log.Message,
-		}
-	}
-	
-	// Build targets list with status
-	type TargetInfo struct {
-		Name              string
-		Address           string
-		Label             string
-		IsDown            bool
-		IsSlow            bool
-		HasPacketLoss     bool
-		IsDisabled        bool   // Whether target is dynamically disabled
-		LatencyMs         float64 // Latest ping latency in ms
-		FailedChecks      int64   // Total down checks
-		HighLatencyChecks int64   // Total high latency checks
-		PacketLossChecks  int64   // Total packet loss checks
-		TotalFailedChecks int64   // Sum of all failed checks
-	}
-	
-	pm.mu.RLock()
-	targets := make([]TargetInfo, len(pm.config.Targets))
-	var totalChecks, successfulChecks int64
-	var totalUptime float64
-	healthyTargets := make([]TargetInfo, 0, len(pm.config.Targets))
-	issueTargets := make([]TargetInfo, 0)
-	criticalTargets := make([]TargetInfo, 0)
-	statsStartTime := pm.statsStartTime
-	
-	for i, target := range pm.config.Targets {
-		stats := pm.targetStats[target.TargetAddr]
-		failedChecks := int64(0)
-		highLatencyChecks := int64(0)
-		packetLossChecks := int64(0)
-		totalChecksTarget := int64(0)
-		successfulChecksTarget := int64(0)
-		
-		if stats != nil {
-			failedChecks = stats.FailedChecks
-			highLatencyChecks = stats.HighLatencyCount
-			packetLossChecks = stats.PacketLossEvents
-			totalChecksTarget = stats.TotalChecks
-			successfulChecksTarget = stats.SuccessfulChecks
-		}
-		
-		targetInfo := TargetInfo{
-			Name:              target.Name,
-			Address:           target.TargetAddr,
-			Label:             getTargetLabel(target.TargetAddr),
-			IsDown:            pm.downTargets[target.TargetAddr],
-			IsSlow:            pm.slowTargets[target.TargetAddr],
-			HasPacketLoss:     pm.packetLossTargets[target.TargetAddr],
-			IsDisabled:        pm.disabledTargets[target.TargetAddr],
-			LatencyMs:         pm.lastLatency[target.TargetAddr],
-			FailedChecks:      failedChecks,
-			HighLatencyChecks: highLatencyChecks,
-			PacketLossChecks:  packetLossChecks,
-			TotalFailedChecks: failedChecks + highLatencyChecks + packetLossChecks,
-		}
-		targets[i] = targetInfo
-		
-		// Calculate health statistics while we have the lock
-		if totalChecksTarget > 0 {
-			uptimePercent := (float64(successfulChecksTarget) / float64(totalChecksTarget)) * 100
-			totalChecks += totalChecksTarget
-			successfulChecks += successfulChecksTarget
-			totalUptime += uptimePercent
-			
-			if uptimePercent >= 99.0 {
-				healthyTargets = append(healthyTargets, targetInfo)
-			} else if uptimePercent >= 95.0 {
-				issueTargets = append(issueTargets, targetInfo)
-			} else {
-				criticalTargets = append(criticalTargets, targetInfo)
-			}
-		}
-	}
-	pm.mu.RUnlock()
-	
-	// Get recent incidents
-	incidents := pm.getRecentIncidents()
-	summary := pm.getIncidentsSummary(pm.config.RecentIncidentsHours)
-	
-	// Calculate final statistics
-	avgUptime := 0.0
-	if len(pm.config.Targets) > 0 {
-		avgUptime = totalUptime / float64(len(pm.config.Targets))
-	}
-	successRate := 0.0
-	if totalChecks > 0 {
-		successRate = (float64(successfulChecks) / float64(totalChecks)) * 100
-	}
-	
-	data := struct {
-		DownCount          int
-		SlowCount          int
-		PacketLossCount    int
-		TotalTargets       int
-		Timestamp          string
-		LogCount           int
-		Logs               []FormattedLog
-		DownClass          string
-		SlowClass          string
-		PacketLossClass    string
-		Targets            []TargetInfo
-		RecentIncidents    []struct {
-			TargetName    string
-			TargetAddress string
-			Timestamp     string
-			EventType     string
-			Description   string
-			IsResolved    bool
-			Duration      string
-			Value         float64
-			Threshold     float64
-		}
-		IncidentsHours     int
-		IncidentsSummary   map[string]interface{}
-		HealthyTargets     []TargetInfo
-		IssueTargets       []TargetInfo
-		CriticalTargets    []TargetInfo
-		AvgUptime          float64
-		TotalChecks        int64
-		SuccessfulChecks   int64
-		SuccessRate        float64
-		StatsStartTime     string
-		ServiceStartTime   string
-	}{
-		DownCount:        downCount,
-		SlowCount:        slowCount,
-		PacketLossCount:  packetLossCount,
-		TotalTargets:     len(pm.config.Targets),
-		Timestamp:        pm.getReportTime().Format("2006-01-02 15:04:05"),
-		LogCount:         pm.config.HTTPLogLines,
-		Logs:             formattedLogs,
-		DownClass:        getClass(downCount),
-		SlowClass:        getWarningClass(slowCount),
-		PacketLossClass:  getWarningClass(packetLossCount),
-		Targets:          targets,
-		RecentIncidents:  incidents,
-		IncidentsHours:   pm.config.RecentIncidentsHours,
-		IncidentsSummary: summary,
-		HealthyTargets:   healthyTargets,
-		IssueTargets:     issueTargets,
-		CriticalTargets:  criticalTargets,
-		AvgUptime:        avgUptime,
-		TotalChecks:      totalChecks,
-		SuccessfulChecks: successfulChecks,
-		SuccessRate:      successRate,
-		StatsStartTime:   statsStartTime.Format("Jan 2 15:04"),
-		ServiceStartTime: pm.serviceStartTime.Format("Jan 2 15:04"),
-	}
-	
-	if err := pm.templates.ExecuteTemplate(w, "report_now.html", data); err != nil{
+	if err := pm.templates.ExecuteTemplate(w, "report_now.html", pm.currentReport()); err != nil {
 		http.Error(w, "Template error", http.StatusInternalServerError)
 		log.Printf("⚠️  Template error: %v", err)
 	}
@@ -817,217 +658,33 @@ func (pm *PingMonitor) handleReportNow(w http.ResponseWriter, r *http.Request) {
 // handleReportAll handles the full report page
 func (pm *PingMonitor) handleReportAll(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	
-	logs := pm.getRecentLogs()
-	
-	pm.mu.RLock()
-	downCount := len(pm.downTargets)
-	slowCount := len(pm.slowTargets)
-	packetLossCount := len(pm.packetLossTargets)
-	pm.mu.RUnlock()
-	
-	pm.lastEmailReportMu.RLock()
-	emailReport := pm.lastEmailReport
-	pm.lastEmailReportMu.RUnlock()
-	
-	var allReportsContent []ReportWithContent
-	if pm.config.ReportsDirectory != "" {
-		reportFiles := pm.getAllReports()
-		for _, filename := range reportFiles {
-			filepath := fmt.Sprintf("%s/%s", pm.config.ReportsDirectory, filename)
-			data, err := os.ReadFile(filepath)
-			if err == nil {
-				allReportsContent = append(allReportsContent, ReportWithContent{
-					Filename: filename,
-					Content:  string(data),
-				})
-			}
-		}
-	}
-	
-	getClass := func(count int) string {
-		if count > 0 {
-			return "status-error"
-		}
-		return "status-good"
-	}
-	
-	getWarningClass := func(count int) string {
-		if count > 0 {
-			return "status-warning"
-		}
-		return "status-good"
-	}
-	
-	type FormattedLog struct {
-		Timestamp string
-		Message   string
-	}
-	formattedLogs := make([]FormattedLog, len(logs))
-	for i, log := range logs {
-		formattedLogs[i] = FormattedLog{
-			Timestamp: log.Timestamp.Format("2006-01-02 15:04:05"),
-			Message:   log.Message,
-		}
-	}
-	
-	// Build targets list with status
-	type TargetInfo struct {
-		Name              string
-		Address           string
-		Label             string
-		IsDown            bool
-		IsSlow            bool
-		HasPacketLoss     bool
-		IsDisabled        bool   // Whether target is dynamically disabled
-		LatencyMs         float64 // Latest ping latency in ms
-		FailedChecks      int64   // Total down checks
-		HighLatencyChecks int64   // Total high latency checks
-		PacketLossChecks  int64   // Total packet loss checks
-		TotalFailedChecks int64   // Sum of all failed checks
-	}
-	
-	pm.mu.RLock()
-	targets := make([]TargetInfo, len(pm.config.Targets))
-	var totalChecks, successfulChecks int64
-	var totalUptime float64
-	healthyTargets := make([]TargetInfo, 0, len(pm.config.Targets))
-	issueTargets := make([]TargetInfo, 0)
-	criticalTargets := make([]TargetInfo, 0)
-	statsStartTime := pm.statsStartTime
-	
-	for i, target := range pm.config.Targets {
-		stats := pm.targetStats[target.TargetAddr]
-		failedChecks := int64(0)
-		highLatencyChecks := int64(0)
-		packetLossChecks := int64(0)
-		totalChecksTarget := int64(0)
-		successfulChecksTarget := int64(0)
-		
-		if stats != nil {
-			failedChecks = stats.FailedChecks
-			highLatencyChecks = stats.HighLatencyCount
-			packetLossChecks = stats.PacketLossEvents
-			totalChecksTarget = stats.TotalChecks
-			successfulChecksTarget = stats.SuccessfulChecks
-		}
-		
-		targetInfo := TargetInfo{
-			Name:              target.Name,
-			Address:           target.TargetAddr,
-			Label:             getTargetLabel(target.TargetAddr),
-			IsDown:            pm.downTargets[target.TargetAddr],
-			IsSlow:            pm.slowTargets[target.TargetAddr],
-			HasPacketLoss:     pm.packetLossTargets[target.TargetAddr],
-			IsDisabled:        pm.disabledTargets[target.TargetAddr],
-			LatencyMs:         pm.lastLatency[target.TargetAddr],
-			FailedChecks:      failedChecks,
-			HighLatencyChecks: highLatencyChecks,
-			PacketLossChecks:  packetLossChecks,
-			TotalFailedChecks: failedChecks + highLatencyChecks + packetLossChecks,
-		}
-		targets[i] = targetInfo
-		
-		// Calculate health statistics while we have the lock
-		if totalChecksTarget > 0 {
-			uptimePercent := (float64(successfulChecksTarget) / float64(totalChecksTarget)) * 100
-			totalChecks += totalChecksTarget
-			successfulChecks += successfulChecksTarget
-			totalUptime += uptimePercent
-			
-			if uptimePercent >= 99.0 {
-				healthyTargets = append(healthyTargets, targetInfo)
-			} else if uptimePercent >= 95.0 {
-				issueTargets = append(issueTargets, targetInfo)
-			} else {
-				criticalTargets = append(criticalTargets, targetInfo)
-			}
-		}
-	}
-	pm.mu.RUnlock()
-	
-	// Get recent incidents
-	incidents := pm.getRecentIncidents()
-	summary := pm.getIncidentsSummary(pm.config.RecentIncidentsHours)
-	
-	// Calculate final statistics
-	avgUptime := 0.0
-	if len(pm.config.Targets) > 0 {
-		avgUptime = totalUptime / float64(len(pm.config.Targets))
-	}
-	successRate := 0.0
-	if totalChecks > 0 {
-		successRate = (float64(successfulChecks) / float64(totalChecks)) * 100
-	}
-	
 	data := struct {
-		DownCount          int
-		SlowCount          int
-		PacketLossCount    int
-		TotalTargets       int
-		Timestamp          string
-		LogCount           int
-		Logs               []FormattedLog
-		DownClass          string
-		SlowClass          string
-		PacketLossClass    string
-		EmailReport        string
-		Schedule           string
-		AllReports         []ReportWithContent
-		ReportsDir         string
-		Targets            []TargetInfo
-		RecentIncidents    []struct {
-			TargetName    string
-			TargetAddress string
-			Timestamp     string
-			EventType     string
-			Description   string
-			IsResolved    bool
-			Duration      string
-			Value         float64
-			Threshold     float64
-		}
-		IncidentsHours     int
-		IncidentsSummary   map[string]interface{}
-		HealthyTargets     []TargetInfo
-		IssueTargets       []TargetInfo
-		CriticalTargets    []TargetInfo
-		AvgUptime          float64
-		TotalChecks        int64
-		SuccessfulChecks   int64
-		SuccessRate        float64
-		StatsStartTime     string
-		ServiceStartTime   string
+		currentReport
+		LatestReport string
+		Delivery     string
+		Schedule     string
+		AllReports   []ReportWithContent
+		ReportsDir   string
 	}{
-		DownCount:        downCount,
-		SlowCount:        slowCount,
-		PacketLossCount:  packetLossCount,
-		TotalTargets:     len(pm.config.Targets),
-		Timestamp:        pm.getReportTime().Format("2006-01-02 15:04:05"),
-		LogCount:         pm.config.HTTPLogLines,
-		Logs:             formattedLogs,
-		DownClass:        getClass(downCount),
-		SlowClass:        getWarningClass(slowCount),
-		PacketLossClass:  getWarningClass(packetLossCount),
-		EmailReport:      emailReport,
-		Schedule:         pm.config.SummaryReportSchedule,
-		AllReports:       allReportsContent,
-		ReportsDir:       pm.config.ReportsDirectory,
-		Targets:          targets,
-		RecentIncidents:  incidents,
-		IncidentsHours:   pm.config.RecentIncidentsHours,
-		IncidentsSummary: summary,
-		HealthyTargets:   healthyTargets,
-		IssueTargets:     issueTargets,
-		CriticalTargets:  criticalTargets,
-		AvgUptime:        avgUptime,
-		TotalChecks:      totalChecks,
-		SuccessfulChecks: successfulChecks,
-		SuccessRate:      successRate,
-		StatsStartTime:   statsStartTime.Format("Jan 2 15:04"),
-		ServiceStartTime: pm.serviceStartTime.Format("Jan 2 15:04"),
+		currentReport: pm.currentReport(),
+		Schedule:      pm.config.reportScheduleLabel(),
+		ReportsDir:    pm.config.ReportsDirectory,
 	}
-	
+	pm.lastEmailReportMu.RLock()
+	data.LatestReport = pm.lastEmailReport
+	data.Delivery = pm.lastReportDelivery
+	pm.lastEmailReportMu.RUnlock()
+
+	for _, filename := range pm.getAllReports() {
+		content, err := os.ReadFile(fmt.Sprintf("%s/%s", data.ReportsDir, filename))
+		if err == nil {
+			data.AllReports = append(data.AllReports, ReportWithContent{
+				Filename: filename,
+				Content:  string(content),
+			})
+		}
+	}
+
 	if err := pm.templates.ExecuteTemplate(w, "report_all.html", data); err != nil {
 		http.Error(w, "Template error", http.StatusInternalServerError)
 		log.Printf("⚠️  Template error: %v", err)
@@ -1041,6 +698,7 @@ func (pm *PingMonitor) handleReportsGraphs(w http.ResponseWriter, r *http.Reques
 	uptime := time.Since(pm.serviceStartTime)
 	schedule := fmt.Sprintf("%s at %s", strings.Title(pm.config.SummaryReportSchedule), pm.config.SummaryReportTime)
 	
+	zone := pm.config.reportLocation()
 	// Build targets list for dropdown
 	type TargetInfo struct {
 		Name       string
@@ -1076,7 +734,7 @@ func (pm *PingMonitor) handleReportsGraphs(w http.ResponseWriter, r *http.Reques
 		Schedule:         schedule,
 		Timestamp:        pm.getReportTime().Format("2006-01-02 15:04:05"),
 		Targets:          targets,
-		ServiceStartTime: pm.serviceStartTime.Format("Jan 2 15:04"),
+		ServiceStartTime: pm.serviceStartTime.In(zone).Format("Jan 2 15:04"),
 	}
 	
 	if err := pm.templates.ExecuteTemplate(w, "report_graphs.html", data); err != nil {
@@ -1116,32 +774,9 @@ func (pm *PingMonitor) handleAPILatencyHistory(w http.ResponseWriter, r *http.Re
 	targets := make([]TargetData, 0, len(pm.config.Targets))
 	
 	for _, target := range pm.config.Targets {
-		points := pm.latencyHistory[target.TargetAddr]
-		if len(points) == 0 {
-			targets = append(targets, TargetData{
-				Name:       target.Name,
-				Address:    target.TargetAddr,
-				Label:      getTargetLabel(target.TargetAddr),
-				IsDisabled: pm.disabledTargets[target.TargetAddr],
-				Points:     []LatencyPoint{},
-			})
-			continue
-		}
-		
-		// Optimize: Since points are appended chronologically (oldest first, newest last),
-		// we can use binary search to find the cutoff point efficiently instead of iterating all points
-		cutoffIndex := sort.Search(len(points), func(i int) bool {
-			return !points[i].Timestamp.Before(cutoff) // Find first point >= cutoff
-		})
-		
-		// Extract filtered points (from cutoffIndex to end, already sorted chronologically)
-		var filteredPoints []LatencyPoint
-		if cutoffIndex < len(points) {
-			// Slice from cutoffIndex to end - this is O(1) operation
-			filteredPoints = points[cutoffIndex:]
-		} else {
-			// No points after cutoff
-			filteredPoints = []LatencyPoint{}
+		points := pointsSince(pm.latencyHistory[target.TargetAddr], cutoff)
+		if points == nil {
+			points = []LatencyPoint{} // The graph client expects an array.
 		}
 		
 		targets = append(targets, TargetData{
@@ -1149,7 +784,7 @@ func (pm *PingMonitor) handleAPILatencyHistory(w http.ResponseWriter, r *http.Re
 			Address:    target.TargetAddr,
 			Label:      getTargetLabel(target.TargetAddr),
 			IsDisabled: pm.disabledTargets[target.TargetAddr],
-			Points:     filteredPoints,
+			Points:     points,
 		})
 	}
 	pm.mu.RUnlock()
@@ -1167,198 +802,102 @@ func (pm *PingMonitor) handleAPILatencyHistory(w http.ResponseWriter, r *http.Re
 	}
 }
 
-// handleAPITargetDisable handles disabling a target
-func (pm *PingMonitor) handleAPITargetDisable(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusMethodNotAllowed)
-		w.Write([]byte(`{"error": "method not allowed"}`))
-		return
-	}
+// Login and target controls accept only a few small text fields. Apply the
+// same total limit to JSON, URL-encoded and multipart bodies, even if chunked.
+const maxFormBytes = 64 << 10
 
-	// Parse target address from form or JSON
-	var targetAddr string
-	contentType := r.Header.Get("Content-Type")
-	if strings.HasPrefix(contentType, "application/json") {
-		var req struct {
-			Target string `json:"target"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			w.Write([]byte(`{"error": "invalid request body"}`))
-			return
-		}
-		targetAddr = req.Target
-	} else {
-		// Handle form data (multipart/form-data or application/x-www-form-urlencoded)
-		// ParseMultipartForm handles both multipart and URL-encoded forms
-		if strings.HasPrefix(contentType, "multipart/form-data") {
-			// For multipart forms, parse with a reasonable size limit (10MB)
-			if err := r.ParseMultipartForm(10 << 20); err != nil {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusBadRequest)
-				w.Write([]byte(`{"error": "invalid multipart form data"}`))
-				return
-			}
-		} else {
-			// For URL-encoded forms
-			if err := r.ParseForm(); err != nil {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusBadRequest)
-				w.Write([]byte(`{"error": "invalid form data"}`))
-				return
-			}
-		}
-		targetAddr = r.FormValue("target")
+func parseForm(w http.ResponseWriter, r *http.Request) error {
+	r.Body = http.MaxBytesReader(w, r.Body, maxFormBytes)
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "multipart/form-data") {
+		return r.ParseMultipartForm(maxFormBytes)
 	}
-
-	if targetAddr == "" {
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusBadRequest)
-		w.Write([]byte(`{"error": "target parameter required"}`))
-		return
-	}
-
-	// Verify target exists
-	pm.mu.Lock()
-	targetExists := false
-	var targetName string
-	for _, target := range pm.config.Targets {
-		if target.TargetAddr == targetAddr {
-			targetExists = true
-			targetName = target.Name
-			break
-		}
-	}
-
-	if !targetExists {
-		pm.mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusNotFound)
-		w.Write([]byte(`{"error": "target not found"}`))
-		return
-	}
-
-	// Disable the target
-	pm.disabledTargets[targetAddr] = true
-	pm.stateSavePending = true // Trigger state save
-	pm.mu.Unlock()
-
-	log.Printf("⏸️  Target disabled: %s (%s)", targetName, targetAddr)
-	pm.addLog(fmt.Sprintf("Target disabled: %s (%s)", targetName, targetAddr))
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	response := struct {
-		Success bool   `json:"success"`
-		Message string `json:"message"`
-		Target  string `json:"target"`
-	}{
-		Success: true,
-		Message: fmt.Sprintf("Target %s disabled", targetName),
-		Target:  targetAddr,
-	}
-	if err := json.NewEncoder(w).Encode(response); err != nil {
-		log.Printf("⚠️  Failed to encode disable response: %v", err)
-	}
+	return r.ParseForm()
 }
 
-// handleAPITargetEnable handles enabling a target
+func bodyErrorStatus(err error) int {
+	var tooLarge *http.MaxBytesError
+	if errors.As(err, &tooLarge) {
+		return http.StatusRequestEntityTooLarge
+	}
+	return http.StatusBadRequest
+}
+
+func parseTarget(w http.ResponseWriter, r *http.Request) (string, error) {
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		var req struct {
+			Target string `json:"target"`
+		}
+		data, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxFormBytes))
+		if err != nil {
+			return "", err
+		}
+		if err := json.Unmarshal(data, &req); err != nil {
+			return "", err
+		}
+		return req.Target, nil
+	}
+	if err := parseForm(w, r); err != nil {
+		return "", err
+	}
+	return r.Form.Get("target"), nil
+}
+
+func (pm *PingMonitor) handleAPITargetDisable(w http.ResponseWriter, r *http.Request) {
+	pm.setTargetDisabled(w, r, true)
+}
+
 func (pm *PingMonitor) handleAPITargetEnable(w http.ResponseWriter, r *http.Request) {
+	pm.setTargetDisabled(w, r, false)
+}
+
+func (pm *PingMonitor) setTargetDisabled(w http.ResponseWriter, r *http.Request, disabled bool) {
+	w.Header().Set("Content-Type", "application/json")
 	if r.Method != http.MethodPost {
-		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusMethodNotAllowed)
 		w.Write([]byte(`{"error": "method not allowed"}`))
 		return
 	}
-
-	// Parse target address from form or JSON
-	var targetAddr string
-	contentType := r.Header.Get("Content-Type")
-	if strings.HasPrefix(contentType, "application/json") {
-		var req struct {
-			Target string `json:"target"`
-		}
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			w.Write([]byte(`{"error": "invalid request body"}`))
-			return
-		}
-		targetAddr = req.Target
-	} else {
-		// Handle form data (multipart/form-data or application/x-www-form-urlencoded)
-		// ParseMultipartForm handles both multipart and URL-encoded forms
-		if strings.HasPrefix(contentType, "multipart/form-data") {
-			// For multipart forms, parse with a reasonable size limit (10MB)
-			if err := r.ParseMultipartForm(10 << 20); err != nil {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusBadRequest)
-				w.Write([]byte(`{"error": "invalid multipart form data"}`))
-				return
-			}
-		} else {
-			// For URL-encoded forms
-			if err := r.ParseForm(); err != nil {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusBadRequest)
-				w.Write([]byte(`{"error": "invalid form data"}`))
-				return
-			}
-		}
-		targetAddr = r.FormValue("target")
+	addr, err := parseTarget(w, r)
+	if err != nil {
+		w.WriteHeader(bodyErrorStatus(err))
+		w.Write([]byte(`{"error": "invalid request body"}`))
+		return
 	}
-
-	if targetAddr == "" {
-		w.Header().Set("Content-Type", "application/json")
+	if addr == "" {
 		w.WriteHeader(http.StatusBadRequest)
 		w.Write([]byte(`{"error": "target parameter required"}`))
 		return
 	}
 
-	// Verify target exists
-	pm.mu.Lock()
-	targetExists := false
-	var targetName string
 	for _, target := range pm.config.Targets {
-		if target.TargetAddr == targetAddr {
-			targetExists = true
-			targetName = target.Name
-			break
+		if target.TargetAddr != addr {
+			continue
 		}
-	}
-
-	if !targetExists {
+		action := "enabled"
+		pm.mu.Lock()
+		if disabled {
+			pm.pauseTargetLocked(addr)
+			action = "disabled"
+		} else {
+			delete(pm.disabledTargets, addr)
+		}
+		pm.markStateDirtyLocked()
 		pm.mu.Unlock()
-		w.Header().Set("Content-Type", "application/json")
-		w.WriteHeader(http.StatusNotFound)
-		w.Write([]byte(`{"error": "target not found"}`))
+
+		msg := fmt.Sprintf("Target %s: %s (%s)", action, target.Name, addr)
+		log.Print(msg)
+		pm.addLog(msg)
+		if err := json.NewEncoder(w).Encode(map[string]any{
+			"success": true,
+			"message": fmt.Sprintf("Target %s %s", target.Name, action),
+			"target":  addr,
+		}); err != nil {
+			log.Printf("⚠️  Failed to encode target response: %v", err)
+		}
 		return
 	}
-
-	// Enable the target
-	delete(pm.disabledTargets, targetAddr)
-	pm.stateSavePending = true // Trigger state save
-	pm.mu.Unlock()
-
-	log.Printf("▶️  Target enabled: %s (%s)", targetName, targetAddr)
-	pm.addLog(fmt.Sprintf("Target enabled: %s (%s)", targetName, targetAddr))
-
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(http.StatusOK)
-	response := struct {
-		Success bool   `json:"success"`
-		Message string `json:"message"`
-		Target  string `json:"target"`
-	}{
-		Success: true,
-		Message: fmt.Sprintf("Target %s enabled", targetName),
-		Target:  targetAddr,
-	}
-	if err := json.NewEncoder(w).Encode(response); err != nil {
-		log.Printf("⚠️  Failed to encode enable response: %v", err)
-	}
+	w.WriteHeader(http.StatusNotFound)
+	w.Write([]byte(`{"error": "target not found"}`))
 }
 
 // handleAPITargetDisableAll handles disabling all targets
@@ -1374,11 +913,11 @@ func (pm *PingMonitor) handleAPITargetDisableAll(w http.ResponseWriter, r *http.
 	disabledCount := 0
 	for _, target := range pm.config.Targets {
 		if !pm.disabledTargets[target.TargetAddr] {
-			pm.disabledTargets[target.TargetAddr] = true
+			pm.pauseTargetLocked(target.TargetAddr)
 			disabledCount++
 		}
 	}
-	pm.stateSavePending = true // Trigger state save
+	pm.markStateDirtyLocked() // Trigger state save
 	pm.mu.Unlock()
 
 	log.Printf("⏸️  All targets disabled (%d targets)", disabledCount)
@@ -1417,7 +956,7 @@ func (pm *PingMonitor) handleAPITargetEnableAll(w http.ResponseWriter, r *http.R
 			enabledCount++
 		}
 	}
-	pm.stateSavePending = true // Trigger state save
+	pm.markStateDirtyLocked() // Trigger state save
 	pm.mu.Unlock()
 
 	log.Printf("▶️  All targets enabled (%d targets)", enabledCount)
@@ -1439,38 +978,54 @@ func (pm *PingMonitor) handleAPITargetEnableAll(w http.ResponseWriter, r *http.R
 	}
 }
 
-// startHTTPServer starts the HTTP server
-func (pm *PingMonitor) startHTTPServer() {
-	if !pm.config.HTTPEnabled {
-		return
-	}
-
+func (pm *PingMonitor) newHTTPServer() *http.Server {
+	mux := http.NewServeMux()
 	// Public routes (no auth required, with security headers)
-	http.HandleFunc("/status", securityHeadersMiddleware(pm.handleStatus))
-	http.HandleFunc("/login", securityHeadersMiddleware(pm.handleLogin))
-	http.HandleFunc("/logout", securityHeadersMiddleware(pm.handleLogout))
-	http.HandleFunc("/static/app.js", securityHeadersMiddleware(pm.handleStaticJS))
-	http.HandleFunc("/static/favicon.svg", securityHeadersMiddleware(pm.handleStaticFavicon))
-	http.HandleFunc("/static/chart.min.js", securityHeadersMiddleware(pm.handleStaticChartJS))
-	http.HandleFunc("/static/chartjs-adapter-date-fns.min.js", securityHeadersMiddleware(pm.handleStaticChartAdapter))
-	http.HandleFunc("/static/graphs.js", securityHeadersMiddleware(pm.handleStaticGraphsJS))
-	http.HandleFunc("/static/hammer.min.js", securityHeadersMiddleware(pm.handleStaticHammerJS))
-	http.HandleFunc("/static/chartjs-plugin-zoom.min.js", securityHeadersMiddleware(pm.handleStaticZoomPlugin))
+	mux.HandleFunc("/status", securityHeadersMiddleware(pm.handleStatus))
+	mux.HandleFunc("/login", securityHeadersMiddleware(pm.handleLogin))
+	mux.HandleFunc("/logout", securityHeadersMiddleware(pm.handleLogout))
+	mux.HandleFunc("/static/app.js", securityHeadersMiddleware(pm.handleStaticJS))
+	mux.HandleFunc("/static/favicon.svg", securityHeadersMiddleware(pm.handleStaticFavicon))
+	mux.HandleFunc("/static/chart.min.js", securityHeadersMiddleware(pm.handleStaticChartJS))
+	mux.HandleFunc("/static/chartjs-adapter-date-fns.min.js", securityHeadersMiddleware(pm.handleStaticChartAdapter))
+	mux.HandleFunc("/static/graphs.js", securityHeadersMiddleware(pm.handleStaticGraphsJS))
+	mux.HandleFunc("/static/hammer.min.js", securityHeadersMiddleware(pm.handleStaticHammerJS))
+	mux.HandleFunc("/static/chartjs-plugin-zoom.min.js", securityHeadersMiddleware(pm.handleStaticZoomPlugin))
 	
 	// Protected routes (require auth if enabled, with security headers)
-	http.HandleFunc("/", securityHeadersMiddleware(pm.rateLimitMiddleware(pm.AuthMiddleware(pm.handleRoot))))
-	http.HandleFunc("/reports", securityHeadersMiddleware(pm.rateLimitMiddleware(pm.AuthMiddleware(pm.handleReports))))
-	http.HandleFunc("/report_now", securityHeadersMiddleware(pm.rateLimitMiddleware(pm.AuthMiddleware(pm.handleReportNow))))
-	http.HandleFunc("/report_all", securityHeadersMiddleware(pm.rateLimitMiddleware(pm.AuthMiddleware(pm.handleReportAll))))
-	http.HandleFunc("/reports/graphs", securityHeadersMiddleware(pm.rateLimitMiddleware(pm.AuthMiddleware(pm.handleReportsGraphs))))
-	http.HandleFunc("/api/latency-history", securityHeadersMiddleware(pm.rateLimitMiddleware(pm.AuthMiddleware(pm.handleAPILatencyHistory))))
-	http.HandleFunc("/api/target/disable", securityHeadersMiddleware(pm.rateLimitMiddleware(pm.AuthMiddleware(pm.handleAPITargetDisable))))
-	http.HandleFunc("/api/target/enable", securityHeadersMiddleware(pm.rateLimitMiddleware(pm.AuthMiddleware(pm.handleAPITargetEnable))))
-	http.HandleFunc("/api/target/disable-all", securityHeadersMiddleware(pm.rateLimitMiddleware(pm.AuthMiddleware(pm.handleAPITargetDisableAll))))
-	http.HandleFunc("/api/target/enable-all", securityHeadersMiddleware(pm.rateLimitMiddleware(pm.AuthMiddleware(pm.handleAPITargetEnableAll))))
-	
+	mux.HandleFunc("/", securityHeadersMiddleware(pm.rateLimitMiddleware(pm.AuthMiddleware(pm.handleRoot))))
+	mux.HandleFunc("/reports", securityHeadersMiddleware(pm.rateLimitMiddleware(pm.AuthMiddleware(pm.handleReports))))
+	mux.HandleFunc("/report_now", securityHeadersMiddleware(pm.rateLimitMiddleware(pm.AuthMiddleware(pm.handleReportNow))))
+	mux.HandleFunc("/report_all", securityHeadersMiddleware(pm.rateLimitMiddleware(pm.AuthMiddleware(pm.handleReportAll))))
+	mux.HandleFunc("/reports/graphs", securityHeadersMiddleware(pm.rateLimitMiddleware(pm.AuthMiddleware(pm.handleReportsGraphs))))
+	mux.HandleFunc("/api/latency-history", securityHeadersMiddleware(pm.rateLimitMiddleware(pm.AuthMiddleware(pm.handleAPILatencyHistory))))
+	mux.HandleFunc("/api/target/disable", securityHeadersMiddleware(pm.rateLimitMiddleware(pm.AuthMiddleware(pm.handleAPITargetDisable))))
+	mux.HandleFunc("/api/target/enable", securityHeadersMiddleware(pm.rateLimitMiddleware(pm.AuthMiddleware(pm.handleAPITargetEnable))))
+	mux.HandleFunc("/api/target/disable-all", securityHeadersMiddleware(pm.rateLimitMiddleware(pm.AuthMiddleware(pm.handleAPITargetDisableAll))))
+	mux.HandleFunc("/api/target/enable-all", securityHeadersMiddleware(pm.rateLimitMiddleware(pm.AuthMiddleware(pm.handleAPITargetEnableAll))))
+
+	return &http.Server{
+		Addr:              pm.config.HTTPListen,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      60 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+}
+
+func (pm *PingMonitor) stopHTTPServer() {
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := pm.httpServer.Shutdown(ctx); err != nil {
+		log.Printf("HTTP shutdown: %v", err)
+		pm.httpServer.Close()
+	}
+}
+
+func (pm *PingMonitor) startHTTPServer() {
 	if pm.httpRateLimiter != nil {
-		go func() {
+		pm.runBackground(func() {
 			ticker := time.NewTicker(5 * time.Minute)
 			defer ticker.Stop()
 			for {
@@ -1481,16 +1036,16 @@ func (pm *PingMonitor) startHTTPServer() {
 					return // Graceful shutdown
 				}
 			}
-		}()
+		})
 	}
 
-	go func() {
+	pm.runBackground(func() {
 		log.Printf("🌐 Starting HTTP server on %s", pm.config.HTTPListen)
 		pm.addLog(fmt.Sprintf("Starting HTTP server on %s", pm.config.HTTPListen))
 		
-		if err := http.ListenAndServe(pm.config.HTTPListen, nil); err != nil {
+		if err := pm.httpServer.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			// Fatal error - exit so systemd can restart the service (network may not be ready)
 			log.Fatalf("❌ Failed to start HTTP server on %s: %v", pm.config.HTTPListen, err)
 		}
-	}()
+	})
 }

@@ -1,14 +1,19 @@
 package main
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
+	"math"
 	"os"
+	"path/filepath"
 	"strings"
+	"time"
 )
 
 // Config represents the configuration structure
 type Config struct {
+	defaultsApplied bool // File settings, including explicit zeros, override defaults.
 	PingIntervalSeconds              int      `json:"ping_interval_seconds"`
 	PingCount                        int      `json:"ping_count"`
 	PingTimeThresholdMs                      int      `json:"ping_time_threshold_ms"`
@@ -76,9 +81,59 @@ type Target struct {
 	TimeoutSeconds             int    `json:"timeout_seconds,omitempty"`
 }
 
+// applyDefaults is shared by file loading and programmatic construction.
+func (c *Config) applyDefaults() {
+	if c.defaultsApplied {
+		return
+	}
+	c.defaultsApplied = true
+	c.PingCount = cmp.Or(c.PingCount, 3)
+	c.HighLatencyRapidConfirmCount = cmp.Or(c.HighLatencyRapidConfirmCount, 2)
+	c.PacketLossRapidConfirmCount = cmp.Or(c.PacketLossRapidConfirmCount, 2)
+	c.AlertStatePingIntervalSeconds = cmp.Or(c.AlertStatePingIntervalSeconds, 5)
+	c.RecoveryConfirmationCount = cmp.Or(c.RecoveryConfirmationCount, 2)
+	c.AlertCooldownMinutes = cmp.Or(c.AlertCooldownMinutes, 15)
+	c.EmailRateLimitPerHour = cmp.Or(c.EmailRateLimitPerHour, 60)
+	c.EmailCriticalReservePercent = cmp.Or(c.EmailCriticalReservePercent, 30)
+	c.MaxConcurrentPings = cmp.Or(c.MaxConcurrentPings, 10)
+	c.DefaultTimeoutSeconds = cmp.Or(c.DefaultTimeoutSeconds, 10)
+	c.SummaryReportSchedule = cmp.Or(c.SummaryReportSchedule, "daily")
+	c.HTTPRateLimitPerMinute = cmp.Or(c.HTTPRateLimitPerMinute, 60)
+	c.Argon2Memory = cmp.Or(c.Argon2Memory, 65536)
+	c.Argon2Time = cmp.Or(c.Argon2Time, 3)
+	c.Argon2Threads = cmp.Or(c.Argon2Threads, 4)
+	c.SessionTimeoutMinutes = cmp.Or(c.SessionTimeoutMinutes, 60)
+	c.MaxLoginAttempts = cmp.Or(c.MaxLoginAttempts, 5)
+	c.LockoutDurationMinutes = cmp.Or(c.LockoutDurationMinutes, 15)
+	c.normalizeOptionalSettings()
+}
+
+// For these settings a zero or empty string explicitly selects the default.
+func (c *Config) normalizeOptionalSettings() {
+	c.PacketLossThresholdPercent = cmp.Or(c.PacketLossThresholdPercent, 50)
+	c.HighLatencyConsecutiveCount = cmp.Or(c.HighLatencyConsecutiveCount, 1)
+	c.PacketLossConsecutiveCount = cmp.Or(c.PacketLossConsecutiveCount, 1)
+	c.HighLatencyRapidConfirmDelaySeconds = cmp.Or(c.HighLatencyRapidConfirmDelaySeconds, 2)
+	c.HighLatencyRapidConfirmIntervalSeconds = cmp.Or(c.HighLatencyRapidConfirmIntervalSeconds, 3)
+	c.PacketLossRapidConfirmDelaySeconds = cmp.Or(c.PacketLossRapidConfirmDelaySeconds, 2)
+	c.PacketLossRapidConfirmIntervalSeconds = cmp.Or(c.PacketLossRapidConfirmIntervalSeconds, 3)
+	c.SummaryReportTime = cmp.Or(c.SummaryReportTime, "09:00")
+	c.HTTPListen = cmp.Or(c.HTTPListen, "127.0.0.1:8080")
+	c.HTTPLogLines = cmp.Or(c.HTTPLogLines, 20)
+	c.ReportsKeepCount = cmp.Or(c.ReportsKeepCount, 10)
+	c.LogBufferFlushSeconds = cmp.Or(c.LogBufferFlushSeconds, 5)
+	c.RecentIncidentsHours = cmp.Or(c.RecentIncidentsHours, 24)
+	c.DNSCacheTTLMinutes = cmp.Or(c.DNSCacheTTLMinutes, 5)
+	c.RecentEventsBufferSize = cmp.Or(c.RecentEventsBufferSize, 500)
+	c.StateSaveIntervalSeconds = cmp.Or(c.StateSaveIntervalSeconds, 5)
+}
+
 // loadConfig loads configuration from a JSON file
 func loadConfig(filename string) (Config, error) {
-	var config Config
+	// Decode over the defaults so validation sees omitted settings and an
+	// explicit empty state_file_path still disables persistence.
+	config := Config{StateFilePath: "./state.json"}
+	config.applyDefaults()
 
 	data, err := os.ReadFile(filename)
 	if err != nil {
@@ -88,7 +143,24 @@ func loadConfig(filename string) (Config, error) {
 	if err := json.Unmarshal(data, &config); err != nil {
 		return config, fmt.Errorf("failed to parse config file: %v", err)
 	}
+	if config.StateFilePath != "" {
+		// Compare actual files as well as paths, including symlinks, hard
+		// links, and case aliases on case-insensitive filesystems.
+		cfgInfo, err := os.Stat(filename)
+		if err != nil {
+			return config, fmt.Errorf("checking config path: %w", err)
+		}
+		stateInfo, err := os.Stat(config.StateFilePath)
+		if filepath.Clean(filename) == filepath.Clean(config.StateFilePath) ||
+			(err == nil && os.SameFile(cfgInfo, stateInfo)) {
+			return config, fmt.Errorf("state_file_path must be different from the configuration file %q", filename)
+		}
+	}
 
+	config.normalizeOptionalSettings()
+	if config.StaggerWindowSeconds == 0 {
+		config.StaggerWindowSeconds = min(20, config.PingIntervalSeconds)
+	}
 	return config, nil
 }
 
@@ -103,6 +175,9 @@ func ValidateConfig(config Config) error {
 	if config.PingIntervalSeconds < 5 {
 		errors = append(errors, "ping_interval_seconds should be at least 5 seconds for reliability")
 	}
+	if int64(config.PingIntervalSeconds) > math.MaxInt64/int64(time.Second) {
+		errors = append(errors, "ping_interval_seconds exceeds the supported duration")
+	}
 	if config.PingCount < 1 {
 		errors = append(errors, "ping_count must be at least 1")
 	}
@@ -116,6 +191,19 @@ func ValidateConfig(config Config) error {
 	}
 	if config.PacketLossThresholdPercent < 0 || config.PacketLossThresholdPercent > 100 {
 		errors = append(errors, "packet_loss_threshold_percent must be between 0 and 100")
+	}
+	if config.HighLatencyRapidConfirmEnabled && config.HighLatencyRapidConfirmCount < 1 {
+		errors = append(errors, "high_latency_rapid_confirm_count must be at least 1")
+	}
+	if config.PacketLossRapidConfirmEnabled && config.PacketLossRapidConfirmCount < 1 {
+		errors = append(errors, "packet_loss_rapid_confirm_count must be at least 1")
+	}
+	if config.HighLatencyConsecutiveCount < 0 || config.PacketLossConsecutiveCount < 0 {
+		errors = append(errors, "consecutive check counts cannot be negative")
+	}
+	if config.HighLatencyRapidConfirmDelaySeconds < 0 || config.HighLatencyRapidConfirmIntervalSeconds < 0 ||
+		config.PacketLossRapidConfirmDelaySeconds < 0 || config.PacketLossRapidConfirmIntervalSeconds < 0 {
+		errors = append(errors, "rapid confirmation delays and intervals cannot be negative")
 	}
 	if config.AlertCooldownMinutes < 0 {
 		errors = append(errors, "alert_cooldown_minutes cannot be negative")
@@ -160,6 +248,30 @@ func ValidateConfig(config Config) error {
 		errors = append(errors, "recovery_confirmation_count should not exceed 10")
 	}
 
+	// Reject values that would panic during buffer allocation, ticker
+	// creation, or report retention. Zero uses the service defaults.
+	if config.HTTPRateLimitPerMinute < 0 {
+		errors = append(errors, "http_rate_limit_per_minute cannot be negative")
+	}
+	if config.HTTPLogLines < 0 {
+		errors = append(errors, "http_log_lines cannot be negative")
+	}
+	if config.LogBufferFlushSeconds < 0 {
+		errors = append(errors, "log_buffer_flush_seconds cannot be negative")
+	}
+	if config.ReportsKeepCount < 0 {
+		errors = append(errors, "reports_keep_count cannot be negative")
+	}
+	if config.RecentEventsBufferSize < 0 {
+		errors = append(errors, "recent_events_buffer_size cannot be negative")
+	}
+	if config.RecentIncidentsHours < 0 {
+		errors = append(errors, "recent_incidents_hours cannot be negative")
+	}
+	if config.DNSCacheTTLMinutes < 0 {
+		errors = append(errors, "dns_cache_ttl_minutes cannot be negative")
+	}
+
 	// Validate email config
 	if config.Email.APIKey == "" || config.Email.APIKey == "your-brevo-api-key-here" {
 		errors = append(errors, "email.api_key must be configured with a valid Brevo API key")
@@ -178,13 +290,15 @@ func ValidateConfig(config Config) error {
 	}
 
 	// Validate summary report settings
+	if config.ReportTimeOffsetHours < -12 || config.ReportTimeOffsetHours > 14 {
+		errors = append(errors, "report_time_offset_hours must be between -12 and 14")
+	}
 	if config.SummaryReportEnabled {
 		if config.SummaryReportSchedule != "daily" && config.SummaryReportSchedule != "weekly" {
 			errors = append(errors, "summary_report_schedule must be 'daily' or 'weekly'")
 		}
 		if config.SummaryReportTime != "" {
-			parts := strings.Split(config.SummaryReportTime, ":")
-			if len(parts) != 2 {
+			if _, err := time.Parse("15:04", config.SummaryReportTime); err != nil {
 				errors = append(errors, "summary_report_time must be in HH:MM format")
 			}
 		}

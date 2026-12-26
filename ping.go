@@ -8,10 +8,58 @@ import (
 	"github.com/go-ping/ping"
 )
 
-// pingTarget pings a single target and returns success status, packet loss, and average RTT
-// updateStats controls whether this ping should count towards failed check statistics
-// (set to false for rapid polling to avoid inflating counters)
-func (pm *PingMonitor) pingTarget(target Target, updateStats bool) (bool, int, float64) {
+// pingTarget returns a completed check, or false if it was cancelled.
+func (pm *PingMonitor) pingTarget(target Target, updateStats bool) (LatencyPoint, bool) {
+	return pm.runProbe(target, updateStats, nil)
+}
+
+// Only network I/O uses a worker. Record the sample and apply all its state
+// changes under one lock, discarding probes that straddled a pause.
+func (pm *PingMonitor) runProbe(target Target, updateStats bool, applyLocked func(Target, LatencyPoint)) (LatencyPoint, bool) {
+	pm.mu.RLock()
+	generation := pm.pauseGeneration[target.TargetAddr]
+	pm.mu.RUnlock()
+	var completed, success bool
+	var loss int
+	var latency float64
+	pm.workerPool.Run(func() {
+		if !pm.monitoringEnabled(target) {
+			return
+		}
+		success, loss, latency = pm.probeTarget(target)
+		completed = true
+	})
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	if !completed || pm.disabledTargets[target.TargetAddr] || generation != pm.pauseGeneration[target.TargetAddr] {
+		return LatencyPoint{}, false
+	}
+	select {
+	case <-pm.stopChan:
+		return LatencyPoint{}, false
+	default:
+	}
+	point := pm.recordPingResultLocked(target, success, loss, latency, updateStats)
+	if applyLocked != nil {
+		applyLocked(target, point)
+	}
+	return point, true
+}
+
+func (pm *PingMonitor) monitoringEnabled(target Target) bool {
+	select {
+	case <-pm.stopChan:
+		return false
+	default:
+	}
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	return !pm.disabledTargets[target.TargetAddr]
+}
+
+// probeTarget performs the network operation. All outcomes, including DNS
+// and socket errors, go through the same accounting path in pingTarget.
+func (pm *PingMonitor) probeTarget(target Target) (bool, int, float64) {
 	// Resolve target address using DNS cache (handles both IPs and DNS names)
 	resolvedAddr, ipChanged, err := pm.dnsCache.Resolve(target.TargetAddr)
 	if err != nil {
@@ -19,21 +67,21 @@ func (pm *PingMonitor) pingTarget(target Target, updateStats bool) (bool, int, f
 		log.Printf("⚠️  DNS resolution failed for %s: %v", formatTargetInfo(target), err)
 		return false, 100, 0
 	}
-	
+
 	// Log DDNS IP changes
 	if ipChanged {
-		logMsg := fmt.Sprintf("🔄 DDNS IP changed for %s: now resolves to %s", 
+		logMsg := fmt.Sprintf("🔄 DDNS IP changed for %s: now resolves to %s",
 			formatTargetInfo(target), resolvedAddr)
 		LogInfo("DDNS IP changed", "target", formatTargetInfo(target), "new_ip", resolvedAddr)
-		log.Printf(logMsg)
+		log.Print(logMsg)
 		pm.addLog(logMsg)
 		pm.recordEvent(target, "ddns_ip_changed", 0, 0, 0)
 	}
-	
+
 	pinger, err := ping.NewPinger(resolvedAddr)
 	if err != nil {
 		LogError("Error creating pinger", "target", formatTargetInfo(target), "resolved_addr", resolvedAddr, "error", err)
-		log.Printf("⚠️  Error creating pinger for %s (%s): %v", 
+		log.Printf("⚠️  Error creating pinger for %s (%s): %v",
 			formatTargetInfo(target), resolvedAddr, err)
 		return false, 100, 0
 	}
@@ -63,37 +111,6 @@ func (pm *PingMonitor) pingTarget(target Target, updateStats bool) (bool, int, f
 	success := packetsRecv > 0
 	avgRttMs := float64(stats.AvgRtt) / float64(time.Millisecond)
 
-	// Store latest latency and history (only if valid)
-	pm.mu.Lock()
-	if success && avgRttMs > 0 {
-		pm.lastLatency[target.TargetAddr] = avgRttMs
-	} else if success && avgRttMs == 0 {
-		// Log when we get a successful ping but 0 latency (rare edge case)
-		log.Printf("⚠️  %s: Successful ping but zero latency (packets recv: %d, sent: %d)", 
-			formatTargetInfo(target), packetsRecv, packetsSent)
-	}
-	
-	// Record latency point for graphs (always, for accurate graph data)
-	point := LatencyPoint{
-		Timestamp:  time.Now(),
-		LatencyMs:  avgRttMs,
-		Success:    success,
-		PacketLoss: packetLossPercent,
-	}
-	pm.latencyHistory[target.TargetAddr] = append(pm.latencyHistory[target.TargetAddr], point)
-	
-	// Keep only last 7 weeks of data (calculated based on interval)
-	// 7 weeks = 49 days = 49 * 24 * 60 * 60 seconds
-	maxPoints := (49 * 24 * 60 * 60) / pm.config.PingIntervalSeconds // ~211,680 points at 20s interval
-	if len(pm.latencyHistory[target.TargetAddr]) > maxPoints {
-		pm.latencyHistory[target.TargetAddr] = pm.latencyHistory[target.TargetAddr][len(pm.latencyHistory[target.TargetAddr])-maxPoints:]
-	}
-	pm.mu.Unlock()
-
-	// Always update basic stats (TotalChecks, SuccessfulChecks, latency tracking)
-	// but only count failures during normal polling (not rapid polling)
-	pm.updateTargetStats(target, success, packetLossPercent, avgRttMs, updateStats)
-
 	// Log the result
 	if success {
 		logMsg := fmt.Sprintf("✓ %s - %d/%d packets received (%.0f%% loss), avg %.2fms",
@@ -110,10 +127,36 @@ func (pm *PingMonitor) pingTarget(target Target, updateStats bool) (bool, int, f
 	return success, packetLossPercent, avgRttMs
 }
 
+func (pm *PingMonitor) recordPingResult(target Target, success bool, packetLossPercent int, avgRttMs float64, updateStats bool) LatencyPoint {
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	return pm.recordPingResultLocked(target, success, packetLossPercent, avgRttMs, updateStats)
+}
+
+func (pm *PingMonitor) recordPingResultLocked(target Target, success bool, packetLossPercent int, avgRttMs float64, updateStats bool) LatencyPoint {
+	if pm.disabledTargets[target.TargetAddr] {
+		return LatencyPoint{}
+	}
+	if success {
+		pm.lastLatency[target.TargetAddr] = avgRttMs
+	}
+
+	// Record latency point for graphs (always, for accurate graph data)
+	point := LatencyPoint{
+		Timestamp:  time.Now(),
+		LatencyMs:  avgRttMs,
+		Success:    success,
+		PacketLoss: packetLossPercent,
+	}
+	pm.latencyHistory[target.TargetAddr] = appendHistory(pm.latencyHistory[target.TargetAddr], point, pm.config.historyLimit())
+	// Extra probes update live status and graphs without weighting cumulative stats.
+	pm.updateTargetStatsLocked(target, success, packetLossPercent, avgRttMs, updateStats)
+	return point
+}
+
 // monitorTarget monitors a single target with graceful degradation
-// updateStats controls whether this ping counts towards failed check statistics
-// (set to false during rapid polling to avoid inflating counters)
-func (pm *PingMonitor) monitorTarget(target Target, now time.Time, updateStats bool) {
+// updateStats marks a sample due at the normal polling cadence.
+func (pm *PingMonitor) monitorTarget(target Target, updateStats bool) {
 	// Panic recovery (concurrency now handled by worker pool)
 	defer func() {
 		if r := recover(); r != nil {
@@ -123,18 +166,17 @@ func (pm *PingMonitor) monitorTarget(target Target, now time.Time, updateStats b
 		}
 	}()
 
-	success, packetLoss, rttMs := pm.pingTarget(target, updateStats)
+	pm.runProbe(target, updateStats, pm.applyProbeLocked)
+}
 
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
-
-	// Capture timestamp AFTER ping completes for accurate timing
-	// This ensures downSince/recoveryTime reflect actual detection time, not when monitoring started
-	detectionTime := time.Now()
+func (pm *PingMonitor) applyProbeLocked(target Target, point LatencyPoint) {
+	success, packetLoss, rttMs := point.Success, point.PacketLoss, point.LatencyMs
+	detectionTime := point.Timestamp
 
 	// Check if status changed (down/up)
 	wasDown := pm.downTargets[target.TargetAddr]
 	requiredRecoveryCount := pm.config.RecoveryConfirmationCount
+	var recovery probeAlert
 
 	if !success && !wasDown {
 		// Target just went down
@@ -145,16 +187,19 @@ func (pm *PingMonitor) monitorTarget(target Target, now time.Time, updateStats b
 		// Target still down - reset recovery counter
 		pm.recoveryConsecutiveCount[target.TargetAddr] = 0
 		delete(pm.recoveryStartedAt, target.TargetAddr)
+		if retry := pm.pendingDownAlerts[target.TargetAddr]; retry != nil && !detectionTime.Before(retry.next) {
+			pm.sendAlertLocked(target, "down", 0, packetLoss, 0)
+		}
 	} else if success && wasDown {
 		// Target was down, now responding - check recovery confirmation
 		pm.recoveryConsecutiveCount[target.TargetAddr]++
 		currentCount := pm.recoveryConsecutiveCount[target.TargetAddr]
-		
+
 		// Track when recovery started (first successful ping)
 		if currentCount == 1 {
 			pm.recoveryStartedAt[target.TargetAddr] = detectionTime
 		}
-		
+
 		if currentCount >= requiredRecoveryCount {
 			// Confirmed recovery - use recoveryStartedAt for accurate timing
 			recoveryTime, exists := pm.recoveryStartedAt[target.TargetAddr]
@@ -165,23 +210,28 @@ func (pm *PingMonitor) monitorTarget(target Target, now time.Time, updateStats b
 			}
 			pm.recoveryConsecutiveCount[target.TargetAddr] = 0
 			delete(pm.recoveryStartedAt, target.TargetAddr)
-			pm.handleTargetRecovered(target, rttMs, packetLoss, recoveryTime)
+			recovery = pm.handleTargetRecovered(target, rttMs, packetLoss, recoveryTime)
 		} else {
 			log.Printf("🔄 %s responding but confirming recovery [%d/%d]",
 				formatTargetInfo(target), currentCount, requiredRecoveryCount)
 		}
 	}
 
-	// Check packet loss and latency thresholds for targets that are up
-	if success {
-		pm.checkPacketLossThreshold(target, packetLoss, rttMs, detectionTime)
-		pm.checkLatencyThreshold(target, rttMs, packetLoss, detectionTime)
+	// Complete both threshold decisions before any email releases pm.mu.
+	if success && !pm.downTargets[target.TargetAddr] {
+		loss := pm.checkPacketLossThreshold(target, packetLoss, rttMs, detectionTime)
+		latency := pm.checkLatencyThreshold(target, rttMs, packetLoss, detectionTime)
+		pm.sendProbeAlertsLocked(target, rttMs, packetLoss, recovery, loss, latency)
 	}
 }
 
 // handleTargetDown handles when a target goes down
 func (pm *PingMonitor) handleTargetDown(target Target, packetLoss int, now time.Time) {
 	pm.downTargets[target.TargetAddr] = true
+	pm.cancelConfirmationsLocked(target.TargetAddr)
+	// An outage breaks any sequence of partial-loss or latency readings.
+	delete(pm.slowConsecutiveCount, target.TargetAddr)
+	delete(pm.packetLossConsecutiveCount, target.TargetAddr)
 	// Only set downSince if it doesn't already exist (preserve from state restoration)
 	// This ensures accurate downtime calculation even after monitor restarts
 	if _, exists := pm.downSince[target.TargetAddr]; !exists {
@@ -192,27 +242,18 @@ func (pm *PingMonitor) handleTargetDown(target Target, packetLoss int, now time.
 		log.Printf("⚠️  Warning: %s detected as down but downSince already exists (%s), preserving original timestamp",
 			formatTargetInfo(target), pm.downSince[target.TargetAddr].Format("2006-01-02 15:04:05"))
 	}
-	pm.criticalSavePending = true // Critical event - save immediately
 	logMsg := fmt.Sprintf("🔴 ALERT: %s is now DOWN", formatTargetInfo(target))
-	log.Printf(logMsg)
-	pm.mu.Unlock()
+	log.Print(logMsg)
 
 	pm.addLog(logMsg)
-	pm.recordEventWithTime(target, "down", 0, 0, 0, now) // Use precise timestamp when target went down
+	pm.recordEventLocked(target, "down", 0, 0, 0, now) // Use precise timestamp when target went down
 
-	if pm.canSendAlert(target, "down") {
-		if err := pm.sendEmail(target, "down", 0, packetLoss, 0); err != nil {
-			log.Printf("⚠️  Failed to send down notification for %s: %v", target.Name, err)
-		} else {
-			pm.recordAlert(target, "down")
-		}
-	}
-	pm.mu.Lock()
+	pm.sendAlertLocked(target, "down", 0, packetLoss, 0)
 }
 
 // handleTargetRecovered handles when a target comes back up
 // recoveryTime is when the first successful ping was received during recovery confirmation
-func (pm *PingMonitor) handleTargetRecovered(target Target, rttMs float64, packetLoss int, recoveryTime time.Time) {
+func (pm *PingMonitor) handleTargetRecovered(target Target, rttMs float64, packetLoss int, recoveryTime time.Time) probeAlert {
 	downSince, exists := pm.downSince[target.TargetAddr]
 	if !exists {
 		// Fallback: use recoveryTime as start (shouldn't happen, but safety check)
@@ -221,439 +262,235 @@ func (pm *PingMonitor) handleTargetRecovered(target Target, rttMs float64, packe
 	}
 	// Calculate accurate downtime: from when it went down to when first successful ping was received
 	downtime := recoveryTime.Sub(downSince)
-	
+
 	// Log detailed timing information for debugging
 	log.Printf("🔍 Downtime calculation for %s: downSince=%s, recoveryTime=%s, downtime=%s",
 		formatTargetInfo(target),
 		downSince.Format("2006-01-02 15:04:05.000"),
 		recoveryTime.Format("2006-01-02 15:04:05.000"),
 		formatDuration(downtime))
-	
+
 	delete(pm.downTargets, target.TargetAddr)
 	delete(pm.downSince, target.TargetAddr)
-	pm.criticalSavePending = true // Critical event - save immediately
+	delete(pm.pendingDownAlerts, target.TargetAddr)
 	logMsg := fmt.Sprintf("🟢 RECOVERY: %s is now UP (was down for %s)",
 		formatTargetInfo(target), formatDuration(downtime))
-	log.Printf(logMsg)
-	pm.mu.Unlock()
+	log.Print(logMsg)
 
 	pm.addLog(logMsg)
-	pm.recordEventWithTime(target, "up", rttMs, 0, downtime, recoveryTime) // Use precise recovery timestamp
+	pm.recordEventLocked(target, "up", rttMs, 0, downtime, recoveryTime) // Use precise recovery timestamp
 
-	if pm.canSendAlert(target, "up") {
-		if err := pm.sendEmail(target, "up", rttMs, packetLoss, downtime); err != nil {
-			log.Printf("⚠️  Failed to send recovery notification for %s: %v", target.Name, err)
-		} else {
-			pm.recordAlert(target, "up")
-		}
-	}
-	pm.mu.Lock()
+	return probeAlert{kind: "up", duration: downtime}
 }
 
-// checkPacketLossThreshold checks and handles packet loss threshold violations with consecutive count
-func (pm *PingMonitor) checkPacketLossThreshold(target Target, packetLoss int, rttMs float64, now time.Time) {
+// Threshold recoveries take effect on the first normal observation. Only
+// outage recovery requires a streak, keyed by the actual target address.
+func (pm *PingMonitor) checkPacketLossThreshold(target Target, packetLoss int, rttMs float64, now time.Time) probeAlert {
+	addr := target.TargetAddr
+	threshold := pm.getPacketLossThreshold(target)
+	if packetLoss >= threshold {
+		if !pm.packetLossTargets[addr] && pm.config.PacketLossRapidConfirmEnabled && pm.packetLossConsecutiveCount[addr] == 0 {
+			pm.startConfirmationLocked(target, "packet_loss", rttMs, packetLoss, now)
+			return probeAlert{}
+		}
+		return pm.countPacketLossLocked(target, packetLoss, now)
+	}
+
+	delete(pm.confirmations, AlertKey{addr, "packet_loss"})
+	if count := pm.packetLossConsecutiveCount[addr]; count > 0 && !pm.packetLossTargets[addr] {
+		log.Printf("✓ %s packet loss returned to normal before alerting threshold (was %d/%d consecutive)", formatTargetInfo(target), count, pm.config.PacketLossConsecutiveCount)
+	}
+	delete(pm.packetLossConsecutiveCount, addr)
+	if !pm.packetLossTargets[addr] {
+		return probeAlert{}
+	}
+	var duration time.Duration
+	if start := pm.packetLossSince[addr]; !start.IsZero() {
+		duration = now.Sub(start)
+	}
+	delete(pm.packetLossTargets, addr)
+	delete(pm.packetLossSince, addr)
+	log.Printf("🟢 RECOVERY: %s packet loss is now NORMAL (%d%% < %d%%)", formatTargetInfo(target), packetLoss, threshold)
+	pm.recordEventLocked(target, "packet_loss_normal", float64(packetLoss), float64(threshold), duration, now)
+	return probeAlert{kind: "packet_loss_normal", duration: duration}
+}
+
+func (pm *PingMonitor) countPacketLossLocked(target Target, packetLoss int, now time.Time) probeAlert {
 	packetLossThreshold := pm.getPacketLossThreshold(target)
 	hadPacketLoss := pm.packetLossTargets[target.TargetAddr]
-	hasPacketLoss := packetLoss >= packetLossThreshold
 	requiredConsecutive := pm.config.PacketLossConsecutiveCount
-	recoveryKey := target.TargetAddr + "_packetloss"
+	// Increment consecutive packet loss counter
+	pm.packetLossConsecutiveCount[target.TargetAddr]++
+	currentCount := pm.packetLossConsecutiveCount[target.TargetAddr]
 
-	if hasPacketLoss {
-		// Reset recovery counter since packet loss is high
-		pm.recoveryConsecutiveCount[recoveryKey] = 0
-		delete(pm.recoveryStartedAt, recoveryKey)
-		
-		// Check if we should trigger rapid confirmation
-		if !hadPacketLoss && pm.config.PacketLossRapidConfirmEnabled && pm.packetLossConsecutiveCount[target.TargetAddr] == 0 {
-			// First detection - trigger rapid confirmation in background
-			log.Printf("🔍 %s packet loss detected (%d%% >= %d%%) - triggering rapid confirmation",
-				formatTargetInfo(target), packetLoss, packetLossThreshold)
-			
-			go pm.rapidConfirmPacketLoss(target, packetLossThreshold, now)
-			return // Let rapid confirmation handle the counting
-		}
-		
-		// Increment consecutive packet loss counter
-		pm.packetLossConsecutiveCount[target.TargetAddr]++
-		currentCount := pm.packetLossConsecutiveCount[target.TargetAddr]
+	if !hadPacketLoss && currentCount >= requiredConsecutive {
+		// Reached threshold - trigger alert
+		pm.packetLossTargets[target.TargetAddr] = true
+		pm.packetLossSince[target.TargetAddr] = now
+		logMsg := fmt.Sprintf("🟠 ALERT: %s has PACKET LOSS (%d%% >= %d%%) for %d consecutive checks",
+			formatTargetInfo(target), packetLoss, packetLossThreshold, currentCount)
+		log.Print(logMsg)
 
-		if !hadPacketLoss && currentCount >= requiredConsecutive {
-			// Reached threshold - trigger alert
-			pm.packetLossTargets[target.TargetAddr] = true
-			pm.packetLossSince[target.TargetAddr] = now
-			pm.criticalSavePending = true // Critical event
-			logMsg := fmt.Sprintf("🟠 ALERT: %s has PACKET LOSS (%d%% >= %d%%) for %d consecutive checks",
-				formatTargetInfo(target), packetLoss, packetLossThreshold, currentCount)
-			log.Printf(logMsg)
-			pm.mu.Unlock()
+		pm.addLog(logMsg)
+		pm.recordEventLocked(target, "packet_loss", float64(packetLoss), float64(packetLossThreshold), 0, now) // Use precise timestamp
 
-			pm.addLog(logMsg)
-			pm.recordEventWithTime(target, "packet_loss", float64(packetLoss), float64(packetLossThreshold), 0, now) // Use precise timestamp
-
-			if pm.canSendAlert(target, "packet_loss") {
-				if err := pm.sendEmail(target, "packet_loss", rttMs, packetLoss, 0); err != nil {
-					log.Printf("⚠️  Failed to send packet loss notification for %s: %v", target.Name, err)
-				} else {
-					pm.recordAlert(target, "packet_loss")
-				}
-			}
-			pm.mu.Lock()
-		} else if !hadPacketLoss && currentCount < requiredConsecutive {
-			// Packet loss detected but not enough consecutive occurrences yet
-			log.Printf("⚠️  %s packet loss detected (%d%% >= %d%%) [%d/%d consecutive]",
-				formatTargetInfo(target), packetLoss, packetLossThreshold, currentCount, requiredConsecutive)
-		}
-	} else {
-		// Packet loss is normal - reset alert counter
-		if pm.packetLossConsecutiveCount[target.TargetAddr] > 0 {
-			log.Printf("✓ %s packet loss returned to normal before alerting threshold (was %d/%d consecutive)",
-				formatTargetInfo(target), pm.packetLossConsecutiveCount[target.TargetAddr], requiredConsecutive)
-		}
-		pm.packetLossConsecutiveCount[target.TargetAddr] = 0
-
-		if hadPacketLoss {
-			// Had packet loss, now normal - check recovery confirmation
-			pm.recoveryConsecutiveCount[recoveryKey]++
-			currentRecoveryCount := pm.recoveryConsecutiveCount[recoveryKey]
-			// Use faster recovery confirmation for packet loss (1 ping instead of 2)
-			// Since we're already in rapid polling mode (1s interval), 1 confirmation is sufficient
-			// This reduces recovery detection time from ~2s to ~1s
-			requiredRecoveryCount := 1
-			
-			// Track when recovery started (first normal ping)
-			if currentRecoveryCount == 1 {
-				pm.recoveryStartedAt[recoveryKey] = now
-			}
-			
-			if currentRecoveryCount >= requiredRecoveryCount {
-				// Confirmed recovery - use recoveryStartedAt for accurate timing
-				recoveryTime, exists := pm.recoveryStartedAt[recoveryKey]
-				if !exists {
-					// Fallback: use current time (shouldn't happen, but safety check)
-					log.Printf("⚠️  Warning: recoveryStartedAt not found for %s packet loss recovery, using now as fallback", formatTargetInfo(target))
-					recoveryTime = now
-				}
-				pm.recoveryConsecutiveCount[recoveryKey] = 0
-				delete(pm.recoveryStartedAt, recoveryKey)
-				duration := time.Duration(0)
-				if startTime, exists := pm.packetLossSince[target.TargetAddr]; exists {
-					duration = recoveryTime.Sub(startTime) // Accurate: from start to first normal
-				}
-				delete(pm.packetLossTargets, target.TargetAddr)
-				delete(pm.packetLossSince, target.TargetAddr)
-				pm.criticalSavePending = true // Critical event
-				log.Printf("🟢 RECOVERY: %s packet loss is now NORMAL (%d%% < %d%%) confirmed after %d check(s)",
-					formatTargetInfo(target), packetLoss, packetLossThreshold, currentRecoveryCount)
-				pm.mu.Unlock()
-
-				pm.recordEventWithTime(target, "packet_loss_normal", float64(packetLoss), float64(packetLossThreshold), duration, recoveryTime) // Use precise recovery timestamp
-
-				if pm.canSendAlert(target, "packet_loss_normal") {
-					if err := pm.sendEmail(target, "packet_loss_normal", rttMs, packetLoss, duration); err != nil {
-						log.Printf("⚠️  Failed to send packet loss recovery notification for %s: %v", target.Name, err)
-					} else {
-						pm.recordAlert(target, "packet_loss_normal")
-					}
-				}
-				pm.mu.Lock()
-			} else {
-				log.Printf("🔄 %s packet loss normal but confirming recovery [%d/%d]",
-					formatTargetInfo(target), currentRecoveryCount, requiredRecoveryCount)
-			}
-		}
+		return probeAlert{kind: "packet_loss"}
+	} else if !hadPacketLoss && currentCount < requiredConsecutive {
+		// Packet loss detected but not enough consecutive occurrences yet
+		log.Printf("⚠️  %s packet loss detected (%d%% >= %d%%) [%d/%d consecutive]",
+			formatTargetInfo(target), packetLoss, packetLossThreshold, currentCount, requiredConsecutive)
 	}
+	return probeAlert{}
 }
 
-// checkLatencyThreshold checks and handles latency threshold violations with consecutive count
-func (pm *PingMonitor) checkLatencyThreshold(target Target, rttMs float64, packetLoss int, now time.Time) {
+func (pm *PingMonitor) checkLatencyThreshold(target Target, rttMs float64, packetLoss int, now time.Time) probeAlert {
+	addr := target.TargetAddr
+	threshold := pm.getTargetThreshold(target)
+	if rttMs > float64(threshold) {
+		if !pm.slowTargets[addr] && pm.config.HighLatencyRapidConfirmEnabled && pm.slowConsecutiveCount[addr] == 0 {
+			pm.startConfirmationLocked(target, "slow", rttMs, packetLoss, now)
+			return probeAlert{}
+		}
+		return pm.countHighLatencyLocked(target, rttMs, now)
+	}
+
+	delete(pm.confirmations, AlertKey{addr, "slow"})
+	if count := pm.slowConsecutiveCount[addr]; count > 0 && !pm.slowTargets[addr] {
+		log.Printf("✓ %s latency returned to normal before alerting threshold (was %d/%d consecutive)", formatTargetInfo(target), count, pm.config.HighLatencyConsecutiveCount)
+	}
+	delete(pm.slowConsecutiveCount, addr)
+	if !pm.slowTargets[addr] {
+		return probeAlert{}
+	}
+	var duration time.Duration
+	if start := pm.slowSince[addr]; !start.IsZero() {
+		duration = now.Sub(start)
+	}
+	delete(pm.slowTargets, addr)
+	delete(pm.slowSince, addr)
+	log.Printf("🟢 RECOVERY: %s latency is now NORMAL (%.2fms <= %dms)", formatTargetInfo(target), rttMs, threshold)
+	pm.recordEventLocked(target, "latency_normal", rttMs, float64(threshold), duration, now)
+	return probeAlert{kind: "normal", duration: duration}
+}
+
+func (pm *PingMonitor) countHighLatencyLocked(target Target, rttMs float64, now time.Time) probeAlert {
 	threshold := pm.getTargetThreshold(target)
 	wasSlow := pm.slowTargets[target.TargetAddr]
-	isSlow := rttMs > float64(threshold)
 	requiredConsecutive := pm.config.HighLatencyConsecutiveCount
-	recoveryKey := target.TargetAddr + "_latency"
+	// Increment consecutive high latency counter
+	pm.slowConsecutiveCount[target.TargetAddr]++
+	currentCount := pm.slowConsecutiveCount[target.TargetAddr]
 
-	if isSlow {
-		// Reset recovery counter since latency is high
-		pm.recoveryConsecutiveCount[recoveryKey] = 0
-		delete(pm.recoveryStartedAt, recoveryKey)
-		
-		// Check if we should trigger rapid confirmation
-		if !wasSlow && pm.config.HighLatencyRapidConfirmEnabled && pm.slowConsecutiveCount[target.TargetAddr] == 0 {
-			// First detection - trigger rapid confirmation in background
-			log.Printf("🔍 %s high latency detected (%.2fms > %dms) - triggering rapid confirmation",
-				formatTargetInfo(target), rttMs, threshold)
-			
-			go pm.rapidConfirmHighLatency(target, threshold, now)
-			return // Let rapid confirmation handle the counting
-		}
-		
-		// Increment consecutive high latency counter
-		pm.slowConsecutiveCount[target.TargetAddr]++
-		currentCount := pm.slowConsecutiveCount[target.TargetAddr]
+	if !wasSlow && currentCount >= requiredConsecutive {
+		// Reached threshold - trigger alert
+		pm.slowTargets[target.TargetAddr] = true
+		pm.slowSince[target.TargetAddr] = now
+		logMsg := fmt.Sprintf("🟡 ALERT: %s has HIGH LATENCY (%.2fms > %dms) for %d consecutive checks",
+			formatTargetInfo(target), rttMs, threshold, currentCount)
+		log.Print(logMsg)
 
-		if !wasSlow && currentCount >= requiredConsecutive {
-			// Reached threshold - trigger alert
-			pm.slowTargets[target.TargetAddr] = true
-			pm.slowSince[target.TargetAddr] = now
-			pm.criticalSavePending = true // Critical event
-			logMsg := fmt.Sprintf("🟡 ALERT: %s has HIGH LATENCY (%.2fms > %dms) for %d consecutive checks",
-				formatTargetInfo(target), rttMs, threshold, currentCount)
-			log.Printf(logMsg)
-			pm.mu.Unlock()
+		pm.addLog(logMsg)
+		pm.recordEventLocked(target, "high_latency", rttMs, float64(threshold), 0, now) // Use precise timestamp
 
-			pm.addLog(logMsg)
-			pm.recordEventWithTime(target, "high_latency", rttMs, float64(threshold), 0, now) // Use precise timestamp
-
-			if pm.canSendAlert(target, "slow") {
-				if err := pm.sendEmail(target, "slow", rttMs, packetLoss, 0); err != nil {
-					log.Printf("⚠️  Failed to send high latency notification for %s: %v", target.Name, err)
-				} else {
-					pm.recordAlert(target, "slow")
-				}
-			}
-			pm.mu.Lock()
-		} else if !wasSlow && currentCount < requiredConsecutive {
-			// High latency detected but not enough consecutive occurrences yet
-			log.Printf("⚠️  %s high latency detected (%.2fms > %dms) [%d/%d consecutive]",
-				formatTargetInfo(target), rttMs, threshold, currentCount, requiredConsecutive)
-		}
-	} else {
-		// Latency is normal - reset alert counter
-		if pm.slowConsecutiveCount[target.TargetAddr] > 0 {
-			log.Printf("✓ %s latency returned to normal before alerting threshold (was %d/%d consecutive)",
-				formatTargetInfo(target), pm.slowConsecutiveCount[target.TargetAddr], requiredConsecutive)
-		}
-		pm.slowConsecutiveCount[target.TargetAddr] = 0
-
-		if wasSlow {
-			// Was slow, now normal - check recovery confirmation
-			pm.recoveryConsecutiveCount[recoveryKey]++
-			currentRecoveryCount := pm.recoveryConsecutiveCount[recoveryKey]
-			// Use faster recovery confirmation for high latency (1 ping instead of 2)
-			// Since we're already in rapid polling mode (1s interval), 1 confirmation is sufficient
-			// This reduces recovery detection time from ~2s to ~1s
-			requiredRecoveryCount := 1
-			
-			// Track when recovery started (first normal ping)
-			if currentRecoveryCount == 1 {
-				pm.recoveryStartedAt[recoveryKey] = now
-			}
-			
-			if currentRecoveryCount >= requiredRecoveryCount {
-				// Confirmed recovery - use recoveryStartedAt for accurate timing
-				recoveryTime, exists := pm.recoveryStartedAt[recoveryKey]
-				if !exists {
-					// Fallback: use current time (shouldn't happen, but safety check)
-					log.Printf("⚠️  Warning: recoveryStartedAt not found for %s latency recovery, using now as fallback", formatTargetInfo(target))
-					recoveryTime = now
-				}
-				pm.recoveryConsecutiveCount[recoveryKey] = 0
-				delete(pm.recoveryStartedAt, recoveryKey)
-				duration := time.Duration(0)
-				if startTime, exists := pm.slowSince[target.TargetAddr]; exists {
-					duration = recoveryTime.Sub(startTime) // Accurate: from start to first normal
-				}
-				delete(pm.slowTargets, target.TargetAddr)
-				delete(pm.slowSince, target.TargetAddr)
-				pm.criticalSavePending = true // Critical event
-				log.Printf("🟢 RECOVERY: %s latency is now NORMAL (%.2fms <= %dms) confirmed after %d check(s)",
-					formatTargetInfo(target), rttMs, threshold, currentRecoveryCount)
-				pm.mu.Unlock()
-
-				pm.recordEventWithTime(target, "latency_normal", rttMs, float64(threshold), duration, recoveryTime) // Use precise recovery timestamp
-
-				if pm.canSendAlert(target, "normal") {
-					if err := pm.sendEmail(target, "normal", rttMs, packetLoss, duration); err != nil {
-						log.Printf("⚠️  Failed to send latency recovery notification for %s: %v", target.Name, err)
-					} else {
-						pm.recordAlert(target, "normal")
-					}
-				}
-				pm.mu.Lock()
-			} else {
-				log.Printf("🔄 %s latency normal but confirming recovery [%d/%d]",
-					formatTargetInfo(target), currentRecoveryCount, requiredRecoveryCount)
-			}
-		}
+		return probeAlert{kind: "slow"}
+	} else if !wasSlow && currentCount < requiredConsecutive {
+		// High latency detected but not enough consecutive occurrences yet
+		log.Printf("⚠️  %s high latency detected (%.2fms > %dms) [%d/%d consecutive]",
+			formatTargetInfo(target), rttMs, threshold, currentCount, requiredConsecutive)
 	}
+	return probeAlert{}
 }
 
-// rapidConfirmHighLatency performs rapid confirmation checks when high latency is first detected
-func (pm *PingMonitor) rapidConfirmHighLatency(target Target, threshold int, detectedTime time.Time) {
-	// Wait initial delay to let transient spikes settle, but respect stop signal
-	select {
-	case <-time.After(time.Duration(pm.config.HighLatencyRapidConfirmDelaySeconds) * time.Second):
-	case <-pm.stopChan:
-		return // Graceful shutdown
-	}
-	
-	confirmCount := 0
-	totalChecks := pm.config.HighLatencyRapidConfirmCount
-	
-	log.Printf("⚡ %s rapid confirmation started (%d checks, %ds interval)",
-		formatTargetInfo(target), totalChecks, pm.config.HighLatencyRapidConfirmIntervalSeconds)
-	
-	for i := 0; i < totalChecks; i++ {
-		if i > 0 {
-			select {
-			case <-time.After(time.Duration(pm.config.HighLatencyRapidConfirmIntervalSeconds) * time.Second):
-			case <-pm.stopChan:
-				return // Graceful shutdown
-			}
-		}
-		
-		// Perform quick ping (don't count in stats - rapid confirmation)
-		success, _, rttMs := pm.pingTarget(target, false)
-		
-		if success && rttMs > float64(threshold) {
-			confirmCount++
-			log.Printf("⚡ %s rapid check %d/%d: HIGH (%.2fms > %dms)",
-				formatTargetInfo(target), i+1, totalChecks, rttMs, threshold)
-		} else if success {
-			log.Printf("⚡ %s rapid check %d/%d: Normal (%.2fms)",
-				formatTargetInfo(target), i+1, totalChecks, rttMs)
-		} else {
-			log.Printf("⚡ %s rapid check %d/%d: Failed (down)",
-				formatTargetInfo(target), i+1, totalChecks)
-		}
-	}
-	
-	// Determine if majority confirms high latency
-	majorityThreshold := (totalChecks / 2) + 1
-	isConfirmed := confirmCount >= majorityThreshold
-	
-	pm.mu.Lock()
-	
-	// Check if target state hasn't changed during rapid checks
-	if pm.slowTargets[target.TargetAddr] {
-		pm.mu.Unlock()
-		log.Printf("⚡ %s rapid confirmation completed but target already marked slow", formatTargetInfo(target))
-		return
-	}
-	
-	if isConfirmed {
-		// Confirmed high latency - increment consecutive counter
-		pm.slowConsecutiveCount[target.TargetAddr]++
-		log.Printf("✅ %s rapid confirmation: CONFIRMED high latency (%d/%d checks) [%d/%d consecutive]",
-			formatTargetInfo(target), confirmCount, totalChecks,
-			pm.slowConsecutiveCount[target.TargetAddr], pm.config.HighLatencyConsecutiveCount)
-		
-		// Check if we've reached the consecutive threshold
-		if pm.slowConsecutiveCount[target.TargetAddr] >= pm.config.HighLatencyConsecutiveCount {
-			pm.slowTargets[target.TargetAddr] = true
-			pm.slowSince[target.TargetAddr] = detectedTime
-			pm.criticalSavePending = true // Critical event - save immediately
-			logMsg := fmt.Sprintf("🟡 ALERT: %s has HIGH LATENCY (confirmed via rapid checks)",
-				formatTargetInfo(target))
-			log.Printf(logMsg)
-			pm.mu.Unlock()
-			
-			pm.addLog(logMsg)
-			pm.recordEventWithTime(target, "high_latency", float64(threshold), float64(threshold), 0, detectedTime) // Use precise detection time
-			
-			if pm.canSendAlert(target, "slow") {
-				if err := pm.sendEmail(target, "slow", float64(threshold), 0, 0); err != nil {
-					log.Printf("⚠️  Failed to send high latency notification for %s: %v", target.Name, err)
-				} else {
-					pm.recordAlert(target, "slow")
-				}
-			}
-			return // Don't unlock again
-		}
-	} else {
-		log.Printf("✅ %s rapid confirmation: NOT confirmed (%d/%d high) - resetting counter",
-			formatTargetInfo(target), confirmCount, totalChecks)
-		pm.slowConsecutiveCount[target.TargetAddr] = 0
-	}
-	pm.mu.Unlock()
+// A pause breaks consecutive measurements but preserves confirmed incidents.
+func (pm *PingMonitor) pauseTargetLocked(addr string) {
+	pm.disabledTargets[addr] = true
+	pm.pauseGeneration[addr]++
+	delete(pm.lastLatency, addr) // Wait for a fresh observation after resume.
+	pm.cancelConfirmationsLocked(addr)
+	delete(pm.slowConsecutiveCount, addr)
+	delete(pm.packetLossConsecutiveCount, addr)
+	delete(pm.recoveryConsecutiveCount, addr)
+	delete(pm.recoveryStartedAt, addr)
 }
 
-// rapidConfirmPacketLoss performs rapid confirmation checks when packet loss is first detected
-func (pm *PingMonitor) rapidConfirmPacketLoss(target Target, lossThreshold int, detectedTime time.Time) {
-	// Wait initial delay to let transient spikes settle, but respect stop signal
-	select {
-	case <-time.After(time.Duration(pm.config.PacketLossRapidConfirmDelaySeconds) * time.Second):
-	case <-pm.stopChan:
-		return // Graceful shutdown
-	}
-	
-	confirmCount := 0
-	totalChecks := pm.config.PacketLossRapidConfirmCount
-	
-	log.Printf("⚡ %s packet loss rapid confirmation started (%d checks, %ds interval)",
-		formatTargetInfo(target), totalChecks, pm.config.PacketLossRapidConfirmIntervalSeconds)
-	
-	for i := 0; i < totalChecks; i++ {
-		if i > 0 {
-			select {
-			case <-time.After(time.Duration(pm.config.PacketLossRapidConfirmIntervalSeconds) * time.Second):
-			case <-pm.stopChan:
-				return // Graceful shutdown
-			}
-		}
-		
-		// Perform quick ping (don't count in stats - rapid confirmation)
-		success, packetLoss, _ := pm.pingTarget(target, false)
-		
-		if success && packetLoss >= lossThreshold {
-			confirmCount++
-			log.Printf("⚡ %s rapid check %d/%d: HIGH LOSS (%d%% >= %d%%)",
-				formatTargetInfo(target), i+1, totalChecks, packetLoss, lossThreshold)
-		} else if success {
-			log.Printf("⚡ %s rapid check %d/%d: Normal (%d%% loss)",
-				formatTargetInfo(target), i+1, totalChecks, packetLoss)
-		} else {
-			log.Printf("⚡ %s rapid check %d/%d: Failed (down)",
-				formatTargetInfo(target), i+1, totalChecks)
-		}
-	}
-	
-	// Determine if majority confirms packet loss
-	majorityThreshold := (totalChecks / 2) + 1
-	isConfirmed := confirmCount >= majorityThreshold
-	
-	pm.mu.Lock()
-	
-	// Check if target state hasn't changed during rapid checks
-	if pm.packetLossTargets[target.TargetAddr] {
-		pm.mu.Unlock()
-		log.Printf("⚡ %s rapid confirmation completed but target already marked with packet loss", formatTargetInfo(target))
+// A new normal sample, a down transition or disabling the target invalidates
+// the outstanding check. An older batch must never confirm a later incident.
+func (pm *PingMonitor) cancelConfirmationsLocked(addr string) {
+	delete(pm.confirmations, AlertKey{addr, "slow"})
+	delete(pm.confirmations, AlertKey{addr, "packet_loss"})
+}
+
+func (pm *PingMonitor) startConfirmationLocked(target Target, kind string, latency float64, loss int, detected time.Time) {
+	key := AlertKey{target.TargetAddr, kind}
+	if pm.confirmations[key] != nil {
 		return
 	}
-	
-	if isConfirmed {
-		// Confirmed packet loss - increment consecutive counter
-		pm.packetLossConsecutiveCount[target.TargetAddr]++
-		log.Printf("✅ %s rapid confirmation: CONFIRMED packet loss (%d/%d checks) [%d/%d consecutive]",
-			formatTargetInfo(target), confirmCount, totalChecks,
-			pm.packetLossConsecutiveCount[target.TargetAddr], pm.config.PacketLossConsecutiveCount)
-		
-		// Check if we've reached the consecutive threshold
-		if pm.packetLossConsecutiveCount[target.TargetAddr] >= pm.config.PacketLossConsecutiveCount {
-			pm.packetLossTargets[target.TargetAddr] = true
-			pm.packetLossSince[target.TargetAddr] = detectedTime
-			pm.criticalSavePending = true // Critical event - save immediately
-			logMsg := fmt.Sprintf("🟠 ALERT: %s has PACKET LOSS (confirmed via rapid checks)",
-				formatTargetInfo(target))
-			log.Printf(logMsg)
-			pm.mu.Unlock()
-			
-			pm.addLog(logMsg)
-			pm.recordEventWithTime(target, "packet_loss", float64(lossThreshold), float64(lossThreshold), 0, detectedTime) // Use precise detection time
-			
-			if pm.canSendAlert(target, "packet_loss") {
-				if err := pm.sendEmail(target, "packet_loss", 0, lossThreshold, 0); err != nil {
-					log.Printf("⚠️  Failed to send packet loss notification for %s: %v", target.Name, err)
-				} else {
-					pm.recordAlert(target, "packet_loss")
-				}
-			}
-			return // Don't unlock again
-		}
-	} else {
-		log.Printf("✅ %s rapid confirmation: NOT confirmed (%d/%d high loss) - resetting counter",
-			formatTargetInfo(target), confirmCount, totalChecks)
-		pm.packetLossConsecutiveCount[target.TargetAddr] = 0
+	sample := &LatencyPoint{Timestamp: detected, Success: true, LatencyMs: latency, PacketLoss: loss}
+	pm.confirmations[key] = sample
+	pm.runBackground(func() { pm.rapidConfirm(target, key, sample) })
+}
+
+func (pm *PingMonitor) rapidConfirm(target Target, key AlertKey, sample *LatencyPoint) {
+	// Canceled probes must not block later batches, or remove a newer one.
+	confirmed := false
+	defer func() {
+		pm.mu.Lock()
+		defer pm.mu.Unlock()
+		pm.finishConfirmationLocked(target, key, sample, confirmed)
+	}()
+	delay := pm.config.HighLatencyRapidConfirmDelaySeconds
+	interval := pm.config.HighLatencyRapidConfirmIntervalSeconds
+	count := pm.config.HighLatencyRapidConfirmCount
+	if key.AlertType == "packet_loss" {
+		delay = pm.config.PacketLossRapidConfirmDelaySeconds
+		interval = pm.config.PacketLossRapidConfirmIntervalSeconds
+		count = pm.config.PacketLossRapidConfirmCount
 	}
-	pm.mu.Unlock()
+
+	exceededCount := 0
+	for i := 0; i < count; i++ {
+		select {
+		case <-pm.stopChan:
+			return
+		case <-time.After(time.Duration(delay) * time.Second):
+		}
+		delay = interval
+		pm.mu.RLock()
+		current := pm.confirmations[key] == sample
+		pm.mu.RUnlock()
+		if !current {
+			return
+		}
+		point, checked := pm.pingTarget(target, false)
+		if !checked {
+			return
+		}
+		exceeded := point.LatencyMs > float64(pm.getTargetThreshold(target))
+		if key.AlertType == "packet_loss" {
+			exceeded = point.PacketLoss >= pm.getPacketLossThreshold(target)
+		}
+		if point.Success && exceeded {
+			exceededCount++
+		}
+	}
+
+	confirmed = exceededCount > count/2
+}
+
+func (pm *PingMonitor) finishConfirmationLocked(target Target, key AlertKey, sample *LatencyPoint, confirmed bool) {
+	if pm.confirmations[key] != sample {
+		return
+	}
+	delete(pm.confirmations, key)
+	if !confirmed || pm.disabledTargets[key.TargetAddr] || pm.downTargets[key.TargetAddr] {
+		return
+	}
+	// Report the measured value from the first detection, not the threshold.
+	var alert probeAlert
+	if key.AlertType == "packet_loss" {
+		alert = pm.countPacketLossLocked(target, sample.PacketLoss, sample.Timestamp)
+	} else {
+		alert = pm.countHighLatencyLocked(target, sample.LatencyMs, sample.Timestamp)
+	}
+	pm.sendProbeAlertsLocked(target, sample.LatencyMs, sample.PacketLoss, alert)
 }

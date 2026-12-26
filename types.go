@@ -81,12 +81,11 @@ type CachedStats struct {
 
 // WorkerPool manages concurrent ping operations
 type WorkerPool struct {
-	workers   int
-	taskChan  chan func()
-	wg        sync.WaitGroup
-	stopChan  chan struct{}
-	stopped   bool
-	mu        sync.Mutex
+	taskChan chan func()
+	wg       sync.WaitGroup
+	pending  sync.WaitGroup
+	stopped  bool
+	mu       sync.RWMutex
 }
 
 // CircularBuffer for recent incidents

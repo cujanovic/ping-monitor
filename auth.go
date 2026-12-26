@@ -21,10 +21,11 @@ type Session struct {
 	ExpiresAt time.Time
 }
 
-// LoginAttempt tracks failed login attempts per IP
+// LoginAttempt tracks failed and pending password checks for one IP.
 type LoginAttempt struct {
-	Count      int
-	LockedUntil time.Time
+	Count     int
+	InFlight  int
+	ExpiresAt time.Time
 }
 
 // SessionManager manages user sessions and login attempts
@@ -66,9 +67,9 @@ func (sm *SessionManager) cleanupExpiredSessions() {
 					delete(sm.sessions, token)
 				}
 			}
-			// Clean up expired lockouts
+			// Expire partial failure counts as well as completed lockouts.
 			for ip, attempt := range sm.loginAttempts {
-				if now.After(attempt.LockedUntil) && attempt.Count >= sm.config.MaxLoginAttempts {
+				if attempt.InFlight == 0 && !now.Before(attempt.ExpiresAt) {
 					delete(sm.loginAttempts, ip)
 				}
 			}
@@ -189,51 +190,45 @@ func (sm *SessionManager) DeleteSession(token string) {
 	sm.mu.Unlock()
 }
 
-// RecordFailedLogin records a failed login attempt
-func (sm *SessionManager) RecordFailedLogin(ip string) {
+// beginLogin reserves an attempt before password verification. Concurrent
+// requests from one IP share the same budget, even while verification runs.
+func (sm *SessionManager) beginLogin(ip string) bool {
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
-	
-	attempt, exists := sm.loginAttempts[ip]
-	if !exists {
-		attempt = &LoginAttempt{Count: 0}
+
+	attempt := sm.loginAttempts[ip]
+	if attempt == nil {
+		attempt = &LoginAttempt{}
 		sm.loginAttempts[ip] = attempt
 	}
-	
+	if !time.Now().Before(attempt.ExpiresAt) {
+		attempt.Count = 0
+	}
+	if attempt.Count+attempt.InFlight >= sm.config.MaxLoginAttempts {
+		return false
+	}
+	attempt.InFlight++
+	return true
+}
+
+func (sm *SessionManager) finishLogin(ip string, success bool) {
+	sm.mu.Lock()
+	defer sm.mu.Unlock()
+
+	attempt := sm.loginAttempts[ip]
+	attempt.InFlight--
+	if success {
+		attempt.Count = 0
+		if attempt.InFlight == 0 {
+			delete(sm.loginAttempts, ip)
+		}
+		return
+	}
 	attempt.Count++
-	
+	attempt.ExpiresAt = time.Now().Add(time.Duration(sm.config.LockoutDurationMinutes) * time.Minute)
 	if attempt.Count >= sm.config.MaxLoginAttempts {
-		attempt.LockedUntil = time.Now().Add(time.Duration(sm.config.LockoutDurationMinutes) * time.Minute)
 		log.Printf("🔒 IP %s locked out after %d failed login attempts", ip, attempt.Count)
 	}
-}
-
-// IsLockedOut checks if an IP is locked out
-func (sm *SessionManager) IsLockedOut(ip string) bool {
-	sm.mu.RLock()
-	defer sm.mu.RUnlock()
-	
-	attempt, exists := sm.loginAttempts[ip]
-	if !exists {
-		return false
-	}
-	
-	if attempt.Count >= sm.config.MaxLoginAttempts {
-		if time.Now().Before(attempt.LockedUntil) {
-			return true
-		}
-		// Lockout expired, reset
-		return false
-	}
-	
-	return false
-}
-
-// ResetLoginAttempts resets login attempts for an IP
-func (sm *SessionManager) ResetLoginAttempts(ip string) {
-	sm.mu.Lock()
-	delete(sm.loginAttempts, ip)
-	sm.mu.Unlock()
 }
 
 // validateReturnURL validates that a return URL is safe (no open redirect)
@@ -252,7 +247,7 @@ func (pm *PingMonitor) validateReturnURL(returnURL string) string {
 	   strings.Contains(returnURL, "\\") ||              // No backslashes anywhere
 	   strings.Contains(returnURL, ":") ||               // No schemes (http:, javascript:)
 	   strings.ContainsAny(returnURL, "\r\n") {          // No newlines
-		log.Printf("⚠️  Invalid return URL (failed security checks): %s", returnURL)
+		log.Printf("⚠️  Invalid return URL (failed security checks): %q", returnURL)
 		return "/"
 	}
 	
@@ -267,7 +262,7 @@ func (pm *PingMonitor) validateReturnURL(returnURL string) string {
 	case "/", "/reports", "/report_now", "/report_all", "/reports/graphs":
 		return returnURL
 	default:
-		log.Printf("⚠️  Invalid return URL (not in whitelist): %s", returnURL)
+		log.Printf("⚠️  Invalid return URL (not in whitelist): %q", returnURL)
 		return "/"
 	}
 }
@@ -340,11 +335,14 @@ func (pm *PingMonitor) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	
 	if r.Method == http.MethodPost {
-		// Get client IP
+		if err := parseForm(w, r); err != nil {
+			http.Error(w, "Invalid login form", bodyErrorStatus(err))
+			return
+		}
 		ip := getClientIP(r)
 		
 		// Check if locked out
-		if pm.sessionManager.IsLockedOut(ip) {
+		if !pm.sessionManager.beginLogin(ip) {
 			// Validate return URL
 			safeReturnURL := pm.validateReturnURL(r.FormValue("return"))
 			
@@ -361,10 +359,10 @@ func (pm *PingMonitor) handleLogin(w http.ResponseWriter, r *http.Request) {
 		}
 		
 		// Verify password
-		password := r.FormValue("password")
+		password := r.PostForm.Get("password")
 		valid, err := VerifyArgon2Hash(password, pm.config.PasswordHash)
+		pm.sessionManager.finishLogin(ip, err == nil && valid)
 		if err != nil || !valid {
-			pm.sessionManager.RecordFailedLogin(ip)
 			log.Printf("⚠️  Failed login attempt from %s", ip)
 			
 			// Validate return URL
@@ -382,9 +380,6 @@ func (pm *PingMonitor) handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		
-		// Reset login attempts on successful login
-		pm.sessionManager.ResetLoginAttempts(ip)
-		
 		// Create session
 		token, err := pm.sessionManager.CreateSession()
 		if err != nil {
@@ -392,13 +387,14 @@ func (pm *PingMonitor) handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		
-		// Set cookie (HTTP-only, SameSite, no Secure flag for HTTP/WireGuard)
+		// Keep HTTP support for local deployments and restrict TLS sessions to HTTPS.
 		http.SetCookie(w, &http.Cookie{
 			Name:     "ping_monitor_session",
 			Value:    token,
 			Path:     "/",
 			MaxAge:   pm.config.SessionTimeoutMinutes * 60,
 			HttpOnly: true,
+			Secure:   r.TLS != nil,
 			SameSite: http.SameSiteStrictMode,
 		})
 		
@@ -453,6 +449,7 @@ func (pm *PingMonitor) handleLogout(w http.ResponseWriter, r *http.Request) {
 		Path:     "/",
 		MaxAge:   -1,
 		HttpOnly: true,
+		Secure:   r.TLS != nil,
 		SameSite: http.SameSiteStrictMode,
 	})
 	

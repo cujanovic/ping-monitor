@@ -5,41 +5,110 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"time"
 )
 
 // AlertState represents the persisted alert state for a target
 type AlertState struct {
-	IsDown        bool      `json:"is_down"`
-	DownSince     time.Time `json:"down_since,omitempty"`
-	IsSlow        bool      `json:"is_slow"`
-	SlowSince     time.Time `json:"slow_since,omitempty"`
-	HasPacketLoss bool      `json:"has_packet_loss"`
-	PacketLossSince time.Time `json:"packet_loss_since,omitempty"`
+	IsDown           bool          `json:"is_down"`
+	DownSince        time.Time     `json:"down_since,omitempty"`
+	DownAlertPending bool          `json:"down_alert_pending,omitempty"`
+	DownRetryAt      time.Time     `json:"down_retry_at,omitzero"`
+	DownRetryDelay   time.Duration `json:"down_retry_delay,omitempty"`
+	IsSlow           bool          `json:"is_slow"`
+	SlowSince        time.Time     `json:"slow_since,omitempty"`
+	HasPacketLoss    bool          `json:"has_packet_loss"`
+	PacketLossSince  time.Time     `json:"packet_loss_since,omitempty"`
 }
 
-// ConsecutiveCounters represents the persisted consecutive counters for a target
-type ConsecutiveCounters struct {
-	SlowCount             int       `json:"slow_count"`
-	PacketLossCount       int       `json:"packet_loss_count"`
-	RecoveryCount         int       `json:"recovery_count"`          // For down recovery
-	LatencyRecoveryCount  int       `json:"latency_recovery_count"`  // For latency recovery
-	PacketLossRecoveryCount int     `json:"packet_loss_recovery_count"` // For packet loss recovery
-	RecoveryStartedAt     time.Time `json:"recovery_started_at,omitempty"`
-	LatencyRecoveryStartedAt time.Time `json:"latency_recovery_started_at,omitempty"`
-	PacketLossRecoveryStartedAt time.Time `json:"packet_loss_recovery_started_at,omitempty"`
+// Delivery records contain only the fields needed for quotas and cooldowns.
+type deliveredEmailState struct {
+	TargetAddr string    `json:"target,omitempty"`
+	AlertType  string    `json:"type"`
+	At         time.Time `json:"at"`
 }
 
-// StateFile represents the persisted state
+// StateFile persists confirmed incidents. A restart breaks probe continuity,
+// so unconfirmed streaks start at zero even if a legacy snapshot contains
+// consecutive_counters from before a later failed recovery.
 type StateFile struct {
-	LastSaved           time.Time                      `json:"last_saved"`
-	Events              map[string][]EventRecord       `json:"events"`           // key: target address
-	TargetStats         map[string]*TargetStats        `json:"target_stats"`     // key: target address
-	StatsStartTime      time.Time                      `json:"stats_start_time"` // When stats collection started
-	LatencyHistory      map[string][]LatencyPoint      `json:"latency_history"`  // key: target address, for graphs
-	AlertStates         map[string]*AlertState         `json:"alert_states"`     // key: target address
-	ConsecutiveCounters map[string]*ConsecutiveCounters `json:"consecutive_counters"` // key: target address
-	DisabledTargets     map[string]bool                `json:"disabled_targets"`     // key: target address
+	LastSaved       time.Time                 `json:"last_saved"`
+	Events          map[string][]EventRecord  `json:"events"`           // key: target address
+	TargetStats     map[string]*TargetStats   `json:"target_stats"`     // key: target address
+	StatsStartTime  time.Time                 `json:"stats_start_time"` // When stats collection started
+	LatencyHistory  map[string][]LatencyPoint `json:"latency_history"`  // key: target address, for graphs
+	AlertStates     map[string]*AlertState    `json:"alert_states"`     // key: target address
+	DisabledTargets map[string]bool           `json:"disabled_targets"` // key: target address
+	Deliveries      []deliveredEmailState     `json:"deliveries,omitempty"`
+}
+
+// Keep all deliveries from the rolling hour, even for targets since removed.
+// For longer cooldowns only the last successful send per key is needed.
+func (pm *PingMonitor) deliveryStateLocked(now time.Time) []deliveredEmailState {
+	hour := now.Add(-time.Hour)
+	cooldown := now.Add(-time.Duration(pm.config.AlertCooldownMinutes) * time.Minute)
+	var deliveries []deliveredEmailState
+	for _, alert := range pm.alertsSent {
+		if alert.at.After(hour) {
+			deliveries = append(deliveries, deliveredEmailState{alert.key.TargetAddr, alert.key.AlertType, alert.at})
+		}
+	}
+	if cooldown.Before(hour) {
+		for key, at := range pm.lastAlertTime {
+			if at.After(cooldown) && !at.After(hour) {
+				deliveries = append(deliveries, deliveredEmailState{key.TargetAddr, key.AlertType, at})
+			}
+		}
+	}
+	return deliveries
+}
+
+func (pm *PingMonitor) restoreDeliveriesLocked(deliveries []deliveredEmailState, now time.Time) {
+	hour := now.Add(-time.Hour)
+	cooldown := now.Add(-time.Duration(pm.config.AlertCooldownMinutes) * time.Minute)
+	pm.alertsSent = nil
+	clear(pm.lastAlertTime)
+	for _, delivery := range deliveries {
+		if delivery.AlertType == "" || delivery.At.After(now) {
+			continue
+		}
+		key := AlertKey{TargetAddr: delivery.TargetAddr, AlertType: delivery.AlertType}
+		if delivery.At.After(hour) {
+			pm.alertsSent = append(pm.alertsSent, sentAlert{key: key, at: delivery.At})
+		}
+		if key.TargetAddr != "" && delivery.At.After(cooldown) && delivery.At.After(pm.lastAlertTime[key]) {
+			pm.lastAlertTime[key] = delivery.At
+		}
+	}
+}
+
+func (pm *PingMonitor) markStateDirtyLocked() {
+	if pm.stateDirtySince.IsZero() {
+		pm.stateDirtySince = time.Now()
+	}
+}
+
+// savePendingState throttles attempts, including retries, without reporting
+// a failed write as a successful save or losing events arriving during I/O.
+func (pm *PingMonitor) savePendingState(throttle time.Duration) error {
+	pm.mu.Lock()
+	if pm.stateDirtySince.IsZero() || time.Since(pm.lastSaveAttempt) < throttle {
+		pm.mu.Unlock()
+		return nil
+	}
+	pm.lastSaveAttempt = time.Now()
+	pendingSince := pm.stateDirtySince
+	pm.stateDirtySince = time.Time{}
+	pm.mu.Unlock()
+
+	if err := pm.saveState(); err != nil {
+		pm.mu.Lock()
+		pm.stateDirtySince = pendingSince
+		pm.mu.Unlock()
+		return err
+	}
+	return nil
 }
 
 // saveState saves the current incidents to disk
@@ -48,20 +117,30 @@ func (pm *PingMonitor) saveState() error {
 		return nil // State persistence disabled
 	}
 
+	// Serialize startup restoration, scheduled saves and the final save.
+	pm.stateSaveMu.Lock()
+	defer pm.stateSaveMu.Unlock()
+	// Stop can arrive before Start calls loadState. A first write may
+	// create a new state file, but must never overwrite an unread one.
+	if !pm.stateInitialized {
+		if _, err := os.Stat(pm.config.StateFilePath); !os.IsNotExist(err) {
+			return fmt.Errorf("refusing to overwrite state before a successful initial read")
+		}
+	}
 	pm.mu.RLock()
-	
+
 	// Collect all events and stats from all targets
 	state := StateFile{
-		LastSaved:           time.Now(),
-		Events:              make(map[string][]EventRecord),
-		TargetStats:         make(map[string]*TargetStats),
-		StatsStartTime:      pm.statsStartTime,
-		LatencyHistory:      make(map[string][]LatencyPoint),
-		AlertStates:         make(map[string]*AlertState),
-		ConsecutiveCounters: make(map[string]*ConsecutiveCounters),
-		DisabledTargets:     make(map[string]bool),
+		LastSaved:       time.Now(),
+		Events:          make(map[string][]EventRecord),
+		TargetStats:     make(map[string]*TargetStats),
+		StatsStartTime:  pm.statsStartTime,
+		LatencyHistory:  make(map[string][]LatencyPoint),
+		AlertStates:     make(map[string]*AlertState),
+		DisabledTargets: make(map[string]bool),
 	}
 
+	state.Deliveries = pm.deliveryStateLocked(state.LastSaved)
 	cutoffTime := time.Now().Add(-time.Duration(pm.config.RecentIncidentsHours) * time.Hour)
 	
 	for addr, stats := range pm.targetStats {
@@ -103,12 +182,17 @@ func (pm *PingMonitor) saveState() error {
 		
 		// Save alert states
 		alertState := &AlertState{
-			IsDown:          pm.downTargets[addr],
-			IsSlow:          pm.slowTargets[addr],
-			HasPacketLoss:   pm.packetLossTargets[addr],
+			IsDown:        pm.downTargets[addr],
+			IsSlow:        pm.slowTargets[addr],
+			HasPacketLoss: pm.packetLossTargets[addr],
 		}
 		if alertState.IsDown {
 			alertState.DownSince = pm.downSince[addr]
+			if retry := pm.pendingDownAlerts[addr]; retry != nil {
+				alertState.DownAlertPending = true
+				alertState.DownRetryAt = retry.next
+				alertState.DownRetryDelay = retry.delay
+			}
 		}
 		if alertState.IsSlow {
 			alertState.SlowSince = pm.slowSince[addr]
@@ -120,41 +204,13 @@ func (pm *PingMonitor) saveState() error {
 		if alertState.IsDown || alertState.IsSlow || alertState.HasPacketLoss {
 			state.AlertStates[addr] = alertState
 		}
-		
-		// Save consecutive counters
-		counters := &ConsecutiveCounters{
-			SlowCount:               pm.slowConsecutiveCount[addr],
-			PacketLossCount:         pm.packetLossConsecutiveCount[addr],
-			RecoveryCount:           pm.recoveryConsecutiveCount[addr],
-			LatencyRecoveryCount:    pm.recoveryConsecutiveCount[addr+"_latency"],
-			PacketLossRecoveryCount: pm.recoveryConsecutiveCount[addr+"_packetloss"],
-		}
-		if t, exists := pm.recoveryStartedAt[addr]; exists {
-			counters.RecoveryStartedAt = t
-		}
-		if t, exists := pm.recoveryStartedAt[addr+"_latency"]; exists {
-			counters.LatencyRecoveryStartedAt = t
-		}
-		if t, exists := pm.recoveryStartedAt[addr+"_packetloss"]; exists {
-			counters.PacketLossRecoveryStartedAt = t
-		}
-		// Only save if there are any non-zero counters
-		if counters.SlowCount > 0 || counters.PacketLossCount > 0 || counters.RecoveryCount > 0 ||
-			counters.LatencyRecoveryCount > 0 || counters.PacketLossRecoveryCount > 0 {
-			state.ConsecutiveCounters[addr] = counters
-		}
 	}
 	
-	// Save latency history - limit to 7 days in state to prevent OOM (in-memory keeps 7 weeks for graphs)
-	persistCutoff := time.Now().Add(-7 * 24 * time.Hour)
+	// Points are immutable. Reuse the seven-day suffix without allocating
+	// a second backing array for every target's full seven-week history.
+	persistCutoff := state.LastSaved.Add(-savedGraphWindow)
 	for addr, points := range pm.latencyHistory {
-		validPoints := make([]LatencyPoint, 0, len(points))
-		for _, point := range points {
-			if point.Timestamp.After(persistCutoff) {
-				validPoints = append(validPoints, point)
-			}
-		}
-		if len(validPoints) > 0 {
+		if validPoints := pointsSince(points, persistCutoff); len(validPoints) > 0 {
 			state.LatencyHistory[addr] = validPoints
 		}
 	}
@@ -173,81 +229,100 @@ func (pm *PingMonitor) saveState() error {
 	
 	pm.mu.RUnlock()
 
-	// Marshal to JSON
-	data, err := json.MarshalIndent(state, "", "  ")
-	if err != nil {
-		return fmt.Errorf("failed to marshal state: %v", err)
+	if err := publishAtomic(pm.config.StateFilePath, func(file *os.File) error {
+		return json.NewEncoder(file).Encode(&state)
+	}); err != nil {
+		return fmt.Errorf("failed to write state file: %w", err)
 	}
-
-	// Write to temporary file first
-	tmpFile := pm.config.StateFilePath + ".tmp"
-	if err := os.WriteFile(tmpFile, data, 0644); err != nil {
-		return fmt.Errorf("failed to write state file: %v", err)
-	}
-
-	// Atomic rename
-	if err := os.Rename(tmpFile, pm.config.StateFilePath); err != nil {
-		// Cleanup temp file on error
-		os.Remove(tmpFile)
-		return fmt.Errorf("failed to rename state file: %v", err)
-	}
-
+	pm.stateInitialized = true
+	pm.mu.Lock()
+	pm.stateReadFailed = false
+	pm.lastStateSave = time.Now()
+	pm.mu.Unlock()
 	return nil
+}
+
+func writeAtomic(path string, data []byte) error {
+	return publishAtomic(path, func(file *os.File) error {
+		_, err := file.Write(data)
+		return err
+	})
+}
+
+// publishAtomic publishes a complete, owner-only file in a single rename.
+func publishAtomic(path string, write func(*os.File) error) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".ping-monitor-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	writeErr := write(tmp)
+	closeErr := tmp.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(tmp.Name(), path)
 }
 
 // loadState loads previously saved incidents from disk
 func (pm *PingMonitor) loadState() error {
+	pm.stateSaveMu.Lock()
+	defer pm.stateSaveMu.Unlock()
+	err := pm.readState()
+	pm.stateInitialized = err == nil
+	pm.mu.Lock()
+	pm.stateReadFailed = err != nil
+	pm.mu.Unlock()
+	return err
+}
+
+func (pm *PingMonitor) readState() error {
 	if pm.config.StateFilePath == "" {
 		return nil // State persistence disabled
 	}
 
-	// Check if file exists
-	if _, err := os.Stat(pm.config.StateFilePath); os.IsNotExist(err) {
+	file, err := os.Open(pm.config.StateFilePath)
+	if os.IsNotExist(err) {
 		log.Printf("📝 No previous state file found, starting fresh")
 		return nil
 	}
-
-	// Read state file
-	data, err := os.ReadFile(pm.config.StateFilePath)
 	if err != nil {
-		return fmt.Errorf("failed to read state file: %v", err)
+		return fmt.Errorf("failed to open state file: %w", err)
 	}
+	defer file.Close()
 
-	// Check if file is empty
-	if len(data) == 0 {
+	if info, err := file.Stat(); err == nil && info.Size() == 0 {
 		log.Printf("⚠️ State file is empty, starting fresh")
 		return nil
 	}
 
-	var state StateFile
-	if err := json.Unmarshal(data, &state); err != nil {
-		// Log error but don't fail - corrupted state shouldn't prevent startup
-		log.Printf("⚠️ Failed to parse state file (corrupted?): %v", err)
-		log.Printf("   Starting with fresh state. Corrupted file will be overwritten.")
-		// Optionally backup the corrupted file
-		backupPath := pm.config.StateFilePath + ".corrupted"
-		if err := os.Rename(pm.config.StateFilePath, backupPath); err == nil {
-			log.Printf("   Corrupted file backed up to: %s", backupPath)
-		}
-		return nil
+	state, err := decodeState(file, pm.config)
+	if err != nil {
+		// Keep an unrelated or malformed file intact, even on shutdown.
+		return fmt.Errorf("cannot restore state, leaving %q untouched: %w", pm.config.StateFilePath, err)
 	}
 
 	// Restore events and stats
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
 
+	pm.restoreDeliveriesLocked(state.Deliveries, time.Now())
 	cutoffTime := time.Now().Add(-time.Duration(pm.config.RecentIncidentsHours) * time.Hour)
 	restoredEventsCount := 0
 	restoredStatsCount := 0
 	
-	// Restore stats start time if it's within the configured period
-	if !state.StatsStartTime.IsZero() && state.StatsStartTime.After(cutoffTime) {
+	// The retention window only applies to events. Cumulative counters
+	// must keep their original start time across restarts.
+	if !state.StatsStartTime.IsZero() && !state.StatsStartTime.After(time.Now()) {
 		pm.statsStartTime = state.StatsStartTime
 		log.Printf("📊 Restored stats start time: %s", state.StatsStartTime.Format("2006-01-02 15:04:05"))
 	} else {
-		// Stats are too old or missing, start fresh
+		// Stats start time is missing or in the future, start fresh
 		pm.statsStartTime = time.Now()
-		log.Printf("📊 Stats start time too old or missing, starting fresh: %s", pm.statsStartTime.Format("2006-01-02 15:04:05"))
+		log.Printf("📊 Stats start time invalid or missing, starting fresh: %s", pm.statsStartTime.Format("2006-01-02 15:04:05"))
 	}
 	
 	// Restore target statistics
@@ -298,32 +373,19 @@ func (pm *PingMonitor) loadState() error {
 		}
 	}
 
-	// Restore latency history (last 7 days from state - in-memory will accumulate 7 weeks at runtime)
+	// History was filtered and compacted while decoding.
 	restoredLatencyPoints := 0
-	if state.LatencyHistory != nil {
-		persistCutoff := time.Now().Add(-7 * 24 * time.Hour)
-		for addr, points := range state.LatencyHistory {
-			// Only restore if target still exists
-			if _, exists := pm.targetStats[addr]; !exists {
-				continue
-			}
-			
-			validPoints := make([]LatencyPoint, 0, len(points))
-			for _, point := range points {
-				if point.Timestamp.After(persistCutoff) {
-					validPoints = append(validPoints, point)
-					restoredLatencyPoints++
-				}
-			}
-			if len(validPoints) > 0 {
-				pm.latencyHistory[addr] = validPoints
-			}
-		}
+	for addr, points := range state.LatencyHistory {
+		pm.latencyHistory[addr] = points
+		restoredLatencyPoints += len(points)
 	}
 
 	// Restore alert states
 	restoredAlertStates := 0
 	for addr, alertState := range state.AlertStates {
+		if alertState == nil {
+			continue
+		}
 		// Only restore if target still exists
 		if _, exists := pm.targetStats[addr]; !exists {
 			continue
@@ -332,6 +394,17 @@ func (pm *PingMonitor) loadState() error {
 		if alertState.IsDown {
 			pm.downTargets[addr] = true
 			pm.downSince[addr] = alertState.DownSince
+			if alertState.DownAlertPending {
+				// A clock adjustment during downtime must not stall retries.
+				next := alertState.DownRetryAt
+				if limit := time.Now().Add(maxDownRetryDelay); next.After(limit) {
+					next = limit
+				}
+				pm.pendingDownAlerts[addr] = &downAlertRetry{
+					next:  next,
+					delay: min(maxDownRetryDelay, max(0, alertState.DownRetryDelay)),
+				}
+			}
 			log.Printf("🔴 Restored DOWN state for %s (since %s)", addr, alertState.DownSince.Format("15:04:05"))
 			restoredAlertStates++
 		}
@@ -346,45 +419,6 @@ func (pm *PingMonitor) loadState() error {
 			pm.packetLossSince[addr] = alertState.PacketLossSince
 			log.Printf("🟠 Restored PACKET LOSS state for %s (since %s)", addr, alertState.PacketLossSince.Format("15:04:05"))
 			restoredAlertStates++
-		}
-	}
-
-	// Restore consecutive counters
-	restoredCounters := 0
-	for addr, counters := range state.ConsecutiveCounters {
-		// Only restore if target still exists
-		if _, exists := pm.targetStats[addr]; !exists {
-			continue
-		}
-		
-		if counters.SlowCount > 0 {
-			pm.slowConsecutiveCount[addr] = counters.SlowCount
-			restoredCounters++
-		}
-		if counters.PacketLossCount > 0 {
-			pm.packetLossConsecutiveCount[addr] = counters.PacketLossCount
-			restoredCounters++
-		}
-		if counters.RecoveryCount > 0 {
-			pm.recoveryConsecutiveCount[addr] = counters.RecoveryCount
-			if !counters.RecoveryStartedAt.IsZero() {
-				pm.recoveryStartedAt[addr] = counters.RecoveryStartedAt
-			}
-			restoredCounters++
-		}
-		if counters.LatencyRecoveryCount > 0 {
-			pm.recoveryConsecutiveCount[addr+"_latency"] = counters.LatencyRecoveryCount
-			if !counters.LatencyRecoveryStartedAt.IsZero() {
-				pm.recoveryStartedAt[addr+"_latency"] = counters.LatencyRecoveryStartedAt
-			}
-			restoredCounters++
-		}
-		if counters.PacketLossRecoveryCount > 0 {
-			pm.recoveryConsecutiveCount[addr+"_packetloss"] = counters.PacketLossRecoveryCount
-			if !counters.PacketLossRecoveryStartedAt.IsZero() {
-				pm.recoveryStartedAt[addr+"_packetloss"] = counters.PacketLossRecoveryStartedAt
-			}
-			restoredCounters++
 		}
 	}
 
@@ -409,8 +443,8 @@ func (pm *PingMonitor) loadState() error {
 		}
 	}
 
-	log.Printf("💾 Restored %d events, %d target stats, %d latency points, %d alert states, %d counters, %d disabled targets from state file (saved: %s)", 
-		restoredEventsCount, restoredStatsCount, restoredLatencyPoints, restoredAlertStates, restoredCounters, restoredDisabledCount, state.LastSaved.Format("2006-01-02 15:04:05"))
+	log.Printf("💾 Restored %d events, %d target stats, %d latency points, %d alert states, %d disabled targets from state file (saved: %s)",
+		restoredEventsCount, restoredStatsCount, restoredLatencyPoints, restoredAlertStates, restoredDisabledCount, state.LastSaved.Format("2006-01-02 15:04:05"))
 
 	return nil
 }
@@ -454,7 +488,7 @@ func (pm *PingMonitor) cleanupOldStats() {
 
 // startStatsCleanupScheduler periodically cleans up old statistics
 func (pm *PingMonitor) startStatsCleanupScheduler() {
-	go func() {
+	pm.runBackground(func() {
 		ticker := time.NewTicker(1 * time.Hour)
 		defer ticker.Stop()
 		
@@ -466,5 +500,5 @@ func (pm *PingMonitor) startStatsCleanupScheduler() {
 				return // Graceful shutdown
 			}
 		}
-	}()
+	})
 }

@@ -64,7 +64,10 @@ fi
 # Stop service if updating
 if [ "$UPDATE_MODE" = true ]; then
     echo -e "${YELLOW}⏹️  Stopping service for update...${NC}"
-    systemctl stop "$SERVICE_NAME" 2>/dev/null || true
+    if ! systemctl stop "$SERVICE_NAME"; then
+        echo -e "${RED}❌ Could not stop the service. Update canceled.${NC}" >&2
+        exit 1
+    fi
     echo -e "${GREEN}✅ Service stopped${NC}"
 fi
 
@@ -143,28 +146,22 @@ su -s /bin/bash -c "cd $INSTALL_DIR && go build -ldflags='-s -w' -trimpath -o pi
 # Make binary executable
 chmod +x ping-monitor
 
-# Check if raw sockets are enabled in config and grant capability if needed
-if [ -f "$INSTALL_DIR/config.json" ]; then
-    USE_RAW=$(grep -o '"use_raw_sockets"[[:space:]]*:[[:space:]]*true' "$INSTALL_DIR/config.json")
-    if [ -n "$USE_RAW" ]; then
-        echo -e "${GREEN}🔐 Raw sockets enabled in config, granting CAP_NET_RAW capability...${NC}"
-        setcap cap_net_raw+ep ping-monitor
-        if [ $? -eq 0 ]; then
-            echo -e "${GREEN}✅ CAP_NET_RAW capability granted${NC}"
-            getcap ping-monitor | grep cap_net_raw > /dev/null
-            if [ $? -eq 0 ]; then
-                echo -e "${GREEN}✅ Capability verified (10-20ms faster pings)${NC}"
-            fi
-        else
-            echo -e "${YELLOW}⚠️  Failed to set capability. Install 'libcap' package.${NC}"
-            echo -e "${YELLOW}   Service will fall back to unprivileged mode.${NC}"
-        fi
-    else
-        echo -e "${GREEN}ℹ️  Raw sockets disabled in config (using unprivileged mode)${NC}"
-        echo -e "${GREEN}   To enable: Set use_raw_sockets: true in config.json${NC}"
+# Read the effective setting as the service user, even for multiline JSON.
+NO_NEW_PRIVILEGES="true"
+USE_RAW_SOCKETS=$(su -s /bin/bash -c './ping-monitor -print-installer-config use_raw_sockets' "$SERVICE_USER")
+if [ "$USE_RAW_SOCKETS" = "true" ]; then
+    echo -e "${GREEN}🔐 Raw sockets enabled in config, granting CAP_NET_RAW capability...${NC}"
+    if ! setcap cap_net_raw+ep ping-monitor; then
+        echo -e "${RED}❌ Could not grant CAP_NET_RAW. Install libcap or disable use_raw_sockets and rerun the installer.${NC}" >&2
+        exit 1
     fi
+    NO_NEW_PRIVILEGES="false"
+    echo -e "${GREEN}✅ CAP_NET_RAW capability granted${NC}"
+elif [ "$USE_RAW_SOCKETS" = "false" ]; then
+    echo -e "${GREEN}ℹ️  Raw sockets disabled in config (using unprivileged mode)${NC}"
 else
-    echo -e "${YELLOW}⚠️  Config file not found, skipping capability grant${NC}"
+    echo -e "${RED}❌ Unable to determine the raw socket setting.${NC}" >&2
+    exit 1
 fi
 
 echo -e "${GREEN}✅ Service binary built successfully${NC}"
@@ -180,39 +177,28 @@ elapsed=0
 
 echo "Waiting for network interface to be ready..."
 
-# Extract HTTP bind address from config
-CONFIG_FILE="$1"
-if [ -f "$CONFIG_FILE" ]; then
-    # Parse HTTP address from config.json (handles both "ip:port" and ":port")
-    HTTP_ADDR=$(grep -oP '"http_addr"\s*:\s*"\K[^"]+' "$CONFIG_FILE" 2>/dev/null || echo "")
-    
-    if [ -n "$HTTP_ADDR" ]; then
-        # Extract IP (everything before last colon, or empty if starts with :)
-        BIND_IP="${HTTP_ADDR%:*}"
-        
-        # If BIND_IP equals HTTP_ADDR, it means there's no colon or it's just ":port"
-        if [ "$BIND_IP" = "$HTTP_ADDR" ]; then
-            BIND_IP=""
-        fi
-        
-        echo "Config HTTP address: $HTTP_ADDR"
-        echo "Extracted bind IP: ${BIND_IP:-0.0.0.0 (all interfaces)}"
-        
-        # Wait for specific IP to be available (skip if empty or 0.0.0.0)
-        if [ -n "$BIND_IP" ] && [ "$BIND_IP" != "0.0.0.0" ] && [ "$BIND_IP" != "::" ]; then
-            while [ $elapsed -lt $MAX_WAIT ]; do
-                if ip addr show | grep -q "inet $BIND_IP"; then
-                    echo "✅ Network interface with $BIND_IP is ready"
-                    exit 0
-                fi
-                echo "⏳ Waiting for $BIND_IP... ($elapsed/$MAX_WAIT seconds)"
-                sleep $WAIT_INTERVAL
-                elapsed=$((elapsed + WAIT_INTERVAL))
-            done
-            echo "⚠️  Timeout waiting for $BIND_IP, proceeding anyway..."
-        else
-            echo "✅ Binding to all interfaces, no wait needed"
-        fi
+# The service's configuration decoder returns an empty address if HTTP is off.
+cd -- "$(dirname "${BASH_SOURCE[0]}")" || exit 1
+HTTP_ADDR=$(./ping-monitor -print-installer-config http_listen) || exit 1
+if [ -n "$HTTP_ADDR" ]; then
+    BIND_IP="${HTTP_ADDR%:*}"
+    BIND_IP="${BIND_IP#[}"
+    BIND_IP="${BIND_IP%]}"
+    echo "Config HTTP address: $HTTP_ADDR"
+
+    # Hostnames and wildcard listeners use the general network check below.
+    if [[ "$BIND_IP" != "0.0.0.0" && "$BIND_IP" != "::" && ( "$BIND_IP" =~ ^[0-9.]+$ || "$BIND_IP" == *:* ) ]]; then
+        while [ $elapsed -lt $MAX_WAIT ]; do
+            if ip addr show | grep -Fq " $BIND_IP/"; then
+                echo "✅ Network interface with $BIND_IP is ready"
+                exit 0
+            fi
+            echo "⏳ Waiting for $BIND_IP... ($elapsed/$MAX_WAIT seconds)"
+            sleep "$WAIT_INTERVAL"
+            elapsed=$((elapsed + WAIT_INTERVAL))
+        done
+        echo "⚠️  Timeout waiting for $BIND_IP, proceeding anyway..."
+        exit 0
     fi
 fi
 
@@ -234,16 +220,6 @@ WAITSCRIPT
 chmod +x "$INSTALL_DIR/wait-for-network.sh"
 chown "$SERVICE_USER:$SERVICE_USER" "$INSTALL_DIR/wait-for-network.sh"
 
-# Check if raw sockets are enabled to determine NoNewPrivileges setting
-NO_NEW_PRIVILEGES="true"
-if [ -f "$INSTALL_DIR/config.json" ]; then
-    USE_RAW_SOCKETS=$(grep -o '"use_raw_sockets"[[:space:]]*:[[:space:]]*true' "$INSTALL_DIR/config.json")
-    if [ -n "$USE_RAW_SOCKETS" ]; then
-        NO_NEW_PRIVILEGES="false"
-        echo -e "${GREEN}ℹ️  Raw sockets enabled - setting NoNewPrivileges=false for capabilities${NC}"
-    fi
-fi
-
 # Create systemd service file
 echo -e "${GREEN}⚙️  Creating systemd service...${NC}"
 cat > "$SERVICE_FILE" << EOF
@@ -260,7 +236,7 @@ Group=$SERVICE_USER
 WorkingDirectory=$INSTALL_DIR
 
 # Wait for network interface before starting
-ExecStartPre=$INSTALL_DIR/wait-for-network.sh $INSTALL_DIR/config.json
+ExecStartPre=$INSTALL_DIR/wait-for-network.sh
 
 ExecStart=$INSTALL_DIR/ping-monitor
 
@@ -301,22 +277,18 @@ chown "$SERVICE_USER:$SERVICE_USER" /var/log/ping-monitor
 
 echo ""
 if [ "$UPDATE_MODE" = true ]; then
-    echo -e "${GREEN}🎉 Update completed successfully!${NC}"
+    echo -e "${YELLOW}🔄 Starting service...${NC}"
+    if ! systemctl start "$SERVICE_NAME" || ! sleep 2 || ! systemctl is-active --quiet "$SERVICE_NAME"; then
+        echo -e "${RED}❌ Service failed to start. Check the service logs.${NC}" >&2
+        echo "  sudo journalctl -u $SERVICE_NAME -n 50" >&2
+        exit 1
+    fi
+    echo -e "${GREEN}🎉 Update completed successfully. Service is running.${NC}"
     echo "================================================"
     echo -e "${GREEN}What was updated:${NC}"
     echo "  • Service binary rebuilt with latest code"
     echo "  • Dependencies updated (go.mod, go.sum)"
     echo "  • Configuration preserved (your settings kept)"
-    echo ""
-    echo -e "${YELLOW}🔄 Starting service...${NC}"
-    systemctl start "$SERVICE_NAME"
-    sleep 2
-    if systemctl is-active --quiet "$SERVICE_NAME"; then
-        echo -e "${GREEN}✅ Service started successfully!${NC}"
-    else
-        echo -e "${RED}❌ Service failed to start. Check logs:${NC}"
-        echo "  sudo journalctl -u $SERVICE_NAME -n 50"
-    fi
 else
     echo -e "${GREEN}🎉 Installation completed successfully!${NC}"
     echo "================================================"
@@ -352,4 +324,3 @@ fi
 echo "  • Pull latest code from git"
 echo "  • Run: sudo ./install.sh"
 echo ""
-echo -e "${GREEN}🚀 Service is ready!${NC}"

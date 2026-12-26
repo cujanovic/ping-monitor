@@ -1,35 +1,40 @@
 package main
 
 import (
-	"context"
 	"fmt"
 	"log"
+	"maps"
 	"math"
 	"os"
+	"slices"
 	"sort"
 	"strings"
 	"time"
-
-	brevo "github.com/getbrevo/brevo-go/lib"
 )
 
-// updateTargetStats updates statistics for a target
-// countFailures controls whether to increment failure counters (FailedChecks, HighLatencyCount, PacketLossEvents)
-// Set to false during rapid polling to avoid inflating failure counts while still tracking totals
-func (pm *PingMonitor) updateTargetStats(target Target, success bool, packetLoss int, latencyMs float64, countFailures bool) {
-	pm.mu.Lock()
-	defer pm.mu.Unlock()
+func (c Config) reportLocation() *time.Location {
+	return time.FixedZone("", c.ReportTimeOffsetHours*3600)
+}
 
+// Extra probes update live status but must not give an incident more weight
+// than an equally long healthy period in the cumulative statistics.
+func (pm *PingMonitor) updateTargetStatsLocked(target Target, success bool, packetLoss int, latencyMs float64, countSample bool) {
 	stats, exists := pm.targetStats[target.TargetAddr]
 	if !exists {
 		stats = &TargetStats{MinLatency: -1, RecentEvents: make([]EventRecord, 0)}
 		pm.targetStats[target.TargetAddr] = stats
 	}
 
+	if success {
+		stats.LastSeen = time.Now()
+	}
+	if !countSample {
+		return
+	}
+
 	stats.TotalChecks++
 	if success {
 		stats.SuccessfulChecks++
-		stats.LastSeen = time.Now() // Track last successful ping
 		
 		// Welford's online algorithm for variance/jitter calculation
 		// https://en.wikipedia.org/wiki/Algorithms_for_calculating_variance#Welford's_online_algorithm
@@ -50,33 +55,20 @@ func (pm *PingMonitor) updateTargetStats(target Target, success bool, packetLoss
 			stats.MaxLatency = latencyMs
 		}
 		
-		// Only count high latency during normal polling
-		if countFailures {
-			threshold := pm.getTargetThreshold(target)
-			if latencyMs > float64(threshold) {
-				stats.HighLatencyCount++
-			}
+		if latencyMs > float64(pm.getTargetThreshold(target)) {
+			stats.HighLatencyCount++
+		}
+		if packetLoss >= pm.getPacketLossThreshold(target) {
+			stats.PacketLossEvents++
 		}
 	} else {
-		// Only count failures during normal polling
-		if countFailures {
-			stats.FailedChecks++
-		}
+		stats.FailedChecks++
 	}
 
 	stats.TotalPacketLoss += int64(packetLoss)
 	
 	if packetLoss > stats.MaxPacketLoss {
 		stats.MaxPacketLoss = packetLoss
-	}
-	
-	// Only count packet loss events during normal polling
-	// Also only count for successful pings (failed pings are already counted in FailedChecks)
-	if countFailures {
-		packetLossThreshold := pm.getPacketLossThreshold(target)
-		if success && packetLoss >= packetLossThreshold {
-			stats.PacketLossEvents++
-		}
 	}
 }
 
@@ -103,17 +95,14 @@ func (pm *PingMonitor) getLatencyStdDev(addr string) float64 {
 	return math.Sqrt(variance)
 }
 
-// recordEvent records an event for summary reporting
-// Uses time.Now() for timestamp - use recordEventWithTime for precise timestamps
 func (pm *PingMonitor) recordEvent(target Target, eventType string, value float64, threshold float64, duration time.Duration) {
-	pm.recordEventWithTime(target, eventType, value, threshold, duration, time.Now())
-}
-
-// recordEventWithTime records an event with a specific timestamp for precise timing
-func (pm *PingMonitor) recordEventWithTime(target Target, eventType string, value float64, threshold float64, duration time.Duration, timestamp time.Time) {
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
+	pm.recordEventLocked(target, eventType, value, threshold, duration, time.Now())
+}
 
+// recordEventLocked keeps each state transition and its incident in the same snapshot.
+func (pm *PingMonitor) recordEventLocked(target Target, eventType string, value float64, threshold float64, duration time.Duration, timestamp time.Time) {
 	stats, exists := pm.targetStats[target.TargetAddr]
 	if !exists {
 		stats = &TargetStats{MinLatency: -1, RecentEvents: make([]EventRecord, 0)}
@@ -138,7 +127,7 @@ func (pm *PingMonitor) recordEventWithTime(target Target, eventType string, valu
 
 	// Mark state as dirty so it gets saved to disk
 	// This triggers event-driven state persistence
-	pm.stateSavePending = true
+	pm.markStateDirtyLocked()
 }
 
 // addLog adds a log entry to the pending buffer
@@ -163,7 +152,7 @@ func (pm *PingMonitor) saveReportToFile(reportText string) error {
 	filename := fmt.Sprintf("report_%s.txt", timestamp)
 	filepath := fmt.Sprintf("%s/%s", pm.config.ReportsDirectory, filename)
 
-	if err := os.WriteFile(filepath, []byte(reportText), 0644); err != nil {
+	if err := writeAtomic(filepath, []byte(reportText)); err != nil {
 		return fmt.Errorf("failed to write report file: %v", err)
 	}
 
@@ -292,21 +281,67 @@ func (pm *PingMonitor) loadLatestReport() {
 
 	pm.lastEmailReportMu.Lock()
 	pm.lastEmailReport = string(data)
+	pm.lastReportDelivery = "Unknown after restart"
 	pm.lastEmailReportMu.Unlock()
 
 	msg := fmt.Sprintf("📂 Loaded previous report: %s", latestEntry.Name())
-	log.Printf(msg)
+	log.Print(msg)
 	pm.addLog(msg)
+}
+
+// reportSnapshot lets the dashboard and email reports use the same event
+// window without holding a monitor lock while sorting, formatting, or sending.
+type reportSnapshot struct {
+	config         Config
+	targetStats    map[string]*TargetStats
+	active         map[string][]EventRecord
+	disabled       map[string]bool
+	statsStartTime time.Time
+	now            time.Time
+}
+
+// reportSnapshotLocked requires pm.mu to be held for reading.
+func (pm *PingMonitor) reportSnapshotLocked() reportSnapshot {
+	snapshot := reportSnapshot{
+		config:         pm.config,
+		targetStats:    make(map[string]*TargetStats, len(pm.targetStats)),
+		active:         make(map[string][]EventRecord),
+		disabled:       maps.Clone(pm.disabledTargets),
+		statsStartTime: pm.statsStartTime,
+		now:            time.Now(),
+	}
+	for addr, stats := range pm.targetStats {
+		if stats != nil {
+			copy := *stats
+			copy.RecentEvents = slices.Clone(stats.RecentEvents)
+			snapshot.targetStats[addr] = &copy
+		}
+		// Confirmed incidents can outlive their start event after retention
+		// cleanup or a restart. Snapshot them with the history under one lock.
+		if pm.downTargets[addr] {
+			snapshot.active[addr] = append(snapshot.active[addr], EventRecord{EventType: "down", Timestamp: pm.downSince[addr]})
+		}
+		if pm.slowTargets[addr] {
+			snapshot.active[addr] = append(snapshot.active[addr], EventRecord{EventType: "high_latency", Timestamp: pm.slowSince[addr]})
+		}
+		if pm.packetLossTargets[addr] {
+			snapshot.active[addr] = append(snapshot.active[addr], EventRecord{EventType: "packet_loss", Timestamp: pm.packetLossSince[addr]})
+		}
+	}
+	return snapshot
+}
+
+func (s reportSnapshot) cutoff() time.Time {
+	return s.now.Add(-time.Duration(s.config.RecentIncidentsHours) * time.Hour)
 }
 
 // sendSummaryReport sends a summary report email
 func (pm *PingMonitor) sendSummaryReport() error {
 	pm.mu.RLock()
-	reportDuration := time.Since(pm.statsStartTime)
+	snapshot := pm.reportSnapshotLocked()
+	pm.mu.RUnlock()
+
 	schedule := pm.config.SummaryReportSchedule
-	now := pm.getReportTime()  // Use getReportTime() to apply offset
-	reportStart := now.Add(-reportDuration)
-	
 	subject := fmt.Sprintf("📊 Ping Monitor %s Summary Report", strings.Title(schedule))
 	
 	var healthyTargets []TargetReport
@@ -317,7 +352,7 @@ func (pm *PingMonitor) sendSummaryReport() error {
 	targetCount := 0
 
 	for _, target := range pm.config.Targets {
-		stats, exists := pm.targetStats[target.TargetAddr]
+		stats, exists := snapshot.targetStats[target.TargetAddr]
 		if !exists || stats.TotalChecks == 0 {
 			continue
 		}
@@ -385,69 +420,72 @@ func (pm *PingMonitor) sendSummaryReport() error {
 	}
 
 	var body strings.Builder
-	pm.buildReportBody(&body, schedule, reportDuration, reportStart, now, targetCount,
+	pm.buildReportBody(&body, snapshot, targetCount,
 		healthyTargets, issueTargets, criticalTargets, avgUptime, totalChecks, successfulChecks)
 	
 	reportText := body.String()
 	pm.lastEmailReportMu.Lock()
-	pm.lastEmailReport = reportText
+	if !snapshot.now.Before(pm.lastReportGenerated) {
+		pm.lastEmailReport = reportText
+		pm.lastReportGenerated = snapshot.now
+		pm.lastReportDelivery = "Pending"
+	}
 	pm.lastEmailReportMu.Unlock()
+	setDelivery := func(status string) {
+		pm.lastEmailReportMu.Lock()
+		if pm.lastReportGenerated == snapshot.now {
+			pm.lastReportDelivery = status
+		}
+		pm.lastEmailReportMu.Unlock()
+	}
 	
 	if err := pm.saveReportToFile(reportText); err != nil {
 		log.Printf("⚠️  Failed to save report to file: %v", err)
 	}
 	
-	pm.mu.RUnlock()
-
-	email := brevo.SendSmtpEmail{
-		Sender: &brevo.SendSmtpEmailSender{
-			Name:  "Ping Monitor",
-			Email: pm.config.Email.From,
-		},
-		To: []brevo.SendSmtpEmailTo{
-			{
-				Email: pm.config.Email.To,
-			},
-		},
-		Subject:     subject,
-		HtmlContent: fmt.Sprintf("<pre>%s</pre>", body.String()),
-		TextContent: body.String(),
+	// Generate the local report even if the global email budget is exhausted.
+	pm.mu.Lock()
+	defer pm.mu.Unlock()
+	key := AlertKey{AlertType: "summary"}
+	if !pm.reserveAlertLocked(key) {
+		setDelivery("Skipped due to email rate limit")
+		pm.addLog("Summary generated, email skipped by rate limit")
+		return nil
 	}
-
-	ctx := context.Background()
-	_, _, err := pm.brevoClient.TransactionalEmailsApi.SendTransacEmail(ctx, email)
+	_, err := pm.deliverEmailLocked(key, subject, reportText)
 	if err != nil {
+		setDelivery("Failed")
 		log.Printf("❌ Failed to send summary report: %v", err)
 		pm.addLog(fmt.Sprintf("Failed to send summary report: %v", err))
 		return fmt.Errorf("failed to send summary report: %v", err)
 	}
 
+	setDelivery("Sent")
 	log.Printf("📊 Summary report sent successfully")
 	pm.addLog("Summary report sent successfully")
 	
-	// Note: We no longer reset stats here. Stats persist and are cleaned up based on the
-	// configured recent_incidents_hours period. This allows stats to cover the full
-	// configured time window (e.g., 24 hours) regardless of report frequency.
-
 	return nil
 }
 
-// buildReportBody builds the summary report body (continued in next message due to length)
-func (pm *PingMonitor) buildReportBody(body *strings.Builder, schedule string, reportDuration time.Duration,
-	reportStart, now time.Time, targetCount int, healthyTargets, issueTargets, criticalTargets []TargetReport,
-	avgUptime float64, totalChecks, successfulChecks int64) {
-	
+// buildReportBody formats a point-in-time summary.
+func (pm *PingMonitor) buildReportBody(body *strings.Builder, snapshot reportSnapshot, targetCount int,
+	healthyTargets, issueTargets, criticalTargets []TargetReport, avgUptime float64, totalChecks, successfulChecks int64) {
+	zone := pm.config.reportLocation()
+	now := snapshot.now.In(zone)
+	reportStart := snapshot.statsStartTime.In(zone)
+	schedule := pm.config.SummaryReportSchedule
 	body.WriteString(fmt.Sprintf("Report Generated: %s\n", now.Format("Jan 2, 2006 15:04")))
-	body.WriteString(fmt.Sprintf("Total Targets Monitored: %d\n\n", targetCount))
+	body.WriteString(fmt.Sprintf("Targets with measurements: %d\n\n", targetCount))
 	
 	// Add Recent Incidents Summary FIRST (uses same time window as web interface)
 	incidentsHours := pm.config.RecentIncidentsHours
-	incidents := pm.getRecentIncidents()
-	summary := pm.getIncidentsSummary(incidentsHours)
-	incidentsCutoff := now.Add(-time.Duration(incidentsHours) * time.Hour)
+	incidents := snapshot.getRecentIncidents()
+	summary := snapshot.summarizeIncidents(incidents)
+	incidentsCutoff := snapshot.cutoff()
 	if summary["TotalIncidents"].(int) > 0 {
 		body.WriteString(strings.Repeat("━", 60) + "\n\n")
-		body.WriteString(fmt.Sprintf("🚨 INCIDENT EVENTS (Last %d hours: since %s)\n\n", incidentsHours, incidentsCutoff.Format("Jan 2 15:04")))
+		body.WriteString(fmt.Sprintf("🚨 INCIDENT EVENTS (Last %d hours: since %s)\n\n", incidentsHours, incidentsCutoff.In(zone).Format("Jan 2 15:04")))
+		body.WriteString("Includes incidents that started earlier. Resolution times cover the full incident. Downtime counts only the portion of resolved outages in this period.\n\n")
 		body.WriteString(fmt.Sprintf("Total Alert Events: %d | ", summary["TotalIncidents"].(int)))
 		body.WriteString(fmt.Sprintf("Resolved: %d (%d%%) | ", 
 			summary["ResolvedCount"].(int), summary["ResolvedPercent"].(int)))
@@ -464,8 +502,8 @@ func (pm *PingMonitor) buildReportBody(body *strings.Builder, schedule string, r
 			if summary["LastResolved"].(string) != "" {
 				body.WriteString(fmt.Sprintf("Last Resolved: %s\n", summary["LastResolved"].(string)))
 			}
-			if summary["TotalDuration"].(string) != "" {
-				body.WriteString(fmt.Sprintf("Total Downtime: %s\n", summary["TotalDuration"].(string)))
+			if downtime := summary["TotalDowntime"].(time.Duration); downtime > 0 {
+				body.WriteString(fmt.Sprintf("Total Downtime: %s\n", formatDuration(downtime)))
 			}
 		}
 		body.WriteString("\n")
@@ -485,6 +523,8 @@ func (pm *PingMonitor) buildReportBody(body *strings.Builder, schedule string, r
 				} else {
 					resolvedStr = " [Resolved]"
 				}
+			} else if incident.IsPaused {
+				resolvedStr = " [MONITORING PAUSED]"
 			} else {
 				resolvedStr = " [ONGOING]"
 			}
@@ -496,47 +536,48 @@ func (pm *PingMonitor) buildReportBody(body *strings.Builder, schedule string, r
 		}
 		body.WriteString("\n")
 	} else {
-		// No incidents - show section with all clear message (matches web interface)
 		body.WriteString(strings.Repeat("━", 60) + "\n\n")
-		body.WriteString(fmt.Sprintf("🚨 INCIDENT EVENTS (Last %d hours: since %s)\n\n", incidentsHours, incidentsCutoff.Format("Jan 2 15:04")))
-		body.WriteString("✅ All Clear! No incident events in the reporting period.\n\n")
+		body.WriteString(fmt.Sprintf("🚨 INCIDENT EVENTS (Last %d hours: since %s)\n\n", incidentsHours, incidentsCutoff.In(zone).Format("Jan 2 15:04")))
+		body.WriteString("No incidents recorded in the reporting period.\n\n")
 	}
 	
 	// Overall Health SECOND
 	body.WriteString(strings.Repeat("━", 60) + "\n\n")
 	body.WriteString(fmt.Sprintf("📈 OVERALL HEALTH (since %s)\n\n", 
-		pm.statsStartTime.Format("Jan 2 15:04")))
-	pm.writeTargetSummary(body, "All Up", healthyTargets, 3, true)
-	pm.writeTargetSummary(body, "Issues", issueTargets, 3, false)
-	pm.writeTargetSummary(body, "Critical", criticalTargets, 3, false)
+		reportStart.Format("Jan 2 15:04")))
+	pm.writeTargetSummary(body, "Uptime ≥ 99%", healthyTargets, 3, true)
+	pm.writeTargetSummary(body, "Uptime 95% to under 99%", issueTargets, 3, false)
+	pm.writeTargetSummary(body, "Uptime below 95%", criticalTargets, 3, false)
 	
-	body.WriteString(fmt.Sprintf("  • Average Uptime: %.2f%%\n", avgUptime))
 	if totalChecks > 0 {
+		body.WriteString(fmt.Sprintf("  • Average Uptime: %.2f%%\n", avgUptime))
 		successRate := (float64(successfulChecks) / float64(totalChecks)) * 100
 		body.WriteString(fmt.Sprintf("  • Total Checks: %s (%s successful)\n", 
 			formatNumber(totalChecks), formatNumber(successfulChecks)))
 		body.WriteString(fmt.Sprintf("  • Success Rate: %.2f%%\n", successRate))
+	} else {
+		body.WriteString("  • Awaiting the first scheduled check\n")
 	}
 	body.WriteString("\n")
 
-	// Failed Checks Statistics - THIRD (matches web interface)
+	// Threshold violations from regularly sampled checks.
 	body.WriteString(strings.Repeat("━", 60) + "\n\n")
-	body.WriteString(fmt.Sprintf("📊 FAILED CHECKS STATISTICS (since %s)\n\n", 
-		pm.statsStartTime.Format("Jan 2 15:04")))
-	body.WriteString("Cumulative counts of individual ping checks that exceeded thresholds.\n")
-	body.WriteString("Multiple failed checks may occur during a single incident event.\n\n")
+	body.WriteString(fmt.Sprintf("📊 THRESHOLD VIOLATIONS (since %s)\n\n",
+		reportStart.Format("Jan 2 15:04")))
+	body.WriteString("These counts cover regularly scheduled checks.\n")
+	body.WriteString("One check may exceed both the latency and packet loss thresholds.\n\n")
 	
 	// Collect all targets and filter to those with issues
 	allTargets := append(append(healthyTargets, issueTargets...), criticalTargets...)
-	targetsWithFailedChecks := []TargetReport{}
+	targetsWithViolations := []TargetReport{}
 	for _, report := range allTargets {
 		if report.TotalIssues > 0 {
-			targetsWithFailedChecks = append(targetsWithFailedChecks, report)
+			targetsWithViolations = append(targetsWithViolations, report)
 		}
 	}
 	
-	if len(targetsWithFailedChecks) > 0 {
-		for _, report := range targetsWithFailedChecks {
+	if len(targetsWithViolations) > 0 {
+		for _, report := range targetsWithViolations {
 			body.WriteString(fmt.Sprintf("%s (%s)\n", report.Target.Name, report.Target.TargetAddr))
 			body.WriteString(fmt.Sprintf("  ✓ Uptime: %.2f%% (%s/%s checks)\n", 
 				report.Uptime, formatNumber(report.Stats.SuccessfulChecks), formatNumber(report.Stats.TotalChecks)))
@@ -545,11 +586,11 @@ func (pm *PingMonitor) buildReportBody(body *strings.Builder, schedule string, r
 					report.AvgLatency, report.MinLatency, report.MaxLatency))
 			}
 			body.WriteString(fmt.Sprintf("  📶 Packet Loss: %.1f%% avg (max: %d%%)\n", report.AvgPacketLoss, report.Stats.MaxPacketLoss))
-			body.WriteString(fmt.Sprintf("  ⚠️  Failed Checks: %d total (%d high latency, %d packet loss, %d down)\n\n", 
+			body.WriteString(fmt.Sprintf("  ⚠️  Threshold violations: %d total (%d high latency, %d packet loss, %d down)\n\n",
 				report.TotalIssues, report.Stats.HighLatencyCount, report.Stats.PacketLossEvents, report.Stats.FailedChecks))
 		}
 	} else {
-		body.WriteString("✅ All Clear! No failed checks - all targets are performing within thresholds.\n\n")
+		body.WriteString("No threshold violations recorded.\n\n")
 	}
 	
 	// Detailed events per target (filtered to RecentIncidentsHours window)
@@ -574,9 +615,9 @@ func (pm *PingMonitor) buildReportBody(body *strings.Builder, schedule string, r
 	}
 
 	body.WriteString(strings.Repeat("━", 60) + "\n\n")
-	// Apply offset to next report time for display
-	nextReportDisplay := pm.getNextReportTime().Add(time.Duration(pm.config.ReportTimeOffsetHours) * time.Hour)
-	body.WriteString(fmt.Sprintf("Next %s report: %s\n", schedule, nextReportDisplay.Format("Jan 2, 2006 15:04")))
+	if pm.config.SummaryReportEnabled {
+		body.WriteString(fmt.Sprintf("Next %s report: %s\n", schedule, pm.getNextReportTime().Format("Jan 2, 2006 15:04")))
+	}
 }
 
 func (pm *PingMonitor) writeTargetSummary(body *strings.Builder, label string, targets []TargetReport, maxShow int, allowPerfect bool) {
@@ -607,7 +648,7 @@ func (pm *PingMonitor) writeTargetSummary(body *strings.Builder, label string, t
 					incidentBreakdown = " (" + strings.Join(incidentParts, ", ") + ")"
 				}
 				
-				body.WriteString(fmt.Sprintf("      - %s: %d failed checks%s\n", report.Target.Name, report.TotalIssues, incidentBreakdown))
+				body.WriteString(fmt.Sprintf("      - %s: %d threshold violations%s\n", report.Target.Name, report.TotalIssues, incidentBreakdown))
 				shown++
 			}
 			if shown == maxShow {
@@ -615,7 +656,7 @@ func (pm *PingMonitor) writeTargetSummary(body *strings.Builder, label string, t
 			}
 		}
 		if !hasIncidents && allowPerfect {
-			body.WriteString(" (all perfect)\n")
+			body.WriteString(" (no threshold violations)\n")
 		} else if !hasIncidents {
 			body.WriteString(":\n")
 			for i, report := range targets {
@@ -636,7 +677,7 @@ func (pm *PingMonitor) writeTargetSummary(body *strings.Builder, label string, t
 						incidentBreakdown = " (" + strings.Join(incidentParts, ", ") + ")"
 					}
 					
-					body.WriteString(fmt.Sprintf("      - %s: %d failed checks%s\n", report.Target.Name, report.TotalIssues, incidentBreakdown))
+					body.WriteString(fmt.Sprintf("      - %s: %d threshold violations%s\n", report.Target.Name, report.TotalIssues, incidentBreakdown))
 				}
 				if i == maxShow-1 && len(targets) > maxShow {
 					body.WriteString(fmt.Sprintf("      - (+%d more targets)\n", len(targets)-maxShow))
@@ -662,14 +703,14 @@ func (pm *PingMonitor) writeTargetDetails(body *strings.Builder, title string, t
 				report.AvgLatency, report.MinLatency, report.MaxLatency))
 		}
 		body.WriteString(fmt.Sprintf("  📶 Packet Loss: %.1f%% avg (max: %d%%)\n", report.AvgPacketLoss, report.Stats.MaxPacketLoss))
-		body.WriteString(fmt.Sprintf("  ⚠️  Failed Checks: %d total (%d high latency, %d packet loss, %d down)\n", 
+		body.WriteString(fmt.Sprintf("  ⚠️  Threshold violations: %d total (%d high latency, %d packet loss, %d down)\n",
 			report.TotalIssues, report.Stats.HighLatencyCount, report.Stats.PacketLossEvents, report.Stats.FailedChecks))
 		
 		if len(report.Stats.RecentEvents) > 0 {
 			body.WriteString("  📋 Recent Events:\n")
 			for _, event := range report.Stats.RecentEvents {
 				// Apply time offset to event timestamps
-				eventTime := event.Timestamp.Add(time.Duration(pm.config.ReportTimeOffsetHours) * time.Hour)
+				eventTime := event.Timestamp.In(pm.config.reportLocation())
 				body.WriteString(fmt.Sprintf("    • [%s] %s\n", 
 					eventTime.Format("Jan 2 15:04:05"), formatEvent(event)))
 			}
@@ -690,9 +731,9 @@ func (pm *PingMonitor) writeDetailedTargets(body *strings.Builder, targets []Tar
 		}
 		body.WriteString(fmt.Sprintf("  📶 Packet Loss: %.1f%% avg (max: %d%%)\n", report.AvgPacketLoss, report.Stats.MaxPacketLoss))
 		
-		// Only show failed checks line if there are any
+		// Only show threshold violations if there are any
 		if report.TotalIssues > 0 {
-			body.WriteString(fmt.Sprintf("  ⚠️  Failed Checks: %d total (%d high latency, %d packet loss, %d down)\n", 
+			body.WriteString(fmt.Sprintf("  ⚠️  Threshold violations: %d total (%d high latency, %d packet loss, %d down)\n",
 				report.TotalIssues, report.Stats.HighLatencyCount, report.Stats.PacketLossEvents, report.Stats.FailedChecks))
 		}
 		
@@ -706,7 +747,7 @@ func (pm *PingMonitor) writeDetailedTargets(body *strings.Builder, targets []Tar
 			for i := 0; i < maxEvents; i++ {
 				event := report.Stats.RecentEvents[i]
 				// Apply time offset to event timestamps
-				eventTime := event.Timestamp.Add(time.Duration(pm.config.ReportTimeOffsetHours) * time.Hour)
+				eventTime := event.Timestamp.In(pm.config.reportLocation())
 				body.WriteString(fmt.Sprintf("    • [%s] %s\n", 
 					eventTime.Format("Jan 2 15:04:05"), formatEvent(event)))
 			}
@@ -742,7 +783,7 @@ func (pm *PingMonitor) writeDetailedTargetEvents(body *strings.Builder, targets 
 		}
 		for i := 0; i < maxEvents; i++ {
 			event := eventsInWindow[i]
-			eventTime := event.Timestamp.Add(time.Duration(pm.config.ReportTimeOffsetHours) * time.Hour)
+			eventTime := event.Timestamp.In(pm.config.reportLocation())
 			body.WriteString(fmt.Sprintf("    • [%s] %s\n", 
 				eventTime.Format("Jan 2 15:04:05"), formatEvent(event)))
 		}
@@ -753,42 +794,20 @@ func (pm *PingMonitor) writeDetailedTargetEvents(body *strings.Builder, targets 
 	}
 }
 
-// getNextReportTime calculates the next report time (without offset, for scheduling)
+// getNextReportTime selects the next calendar date in the report time zone.
 func (pm *PingMonitor) getNextReportTime() time.Time {
-	now := time.Now()
-	
-	reportTime := "00:00"
-	if pm.config.SummaryReportTime != "" {
-		reportTime = pm.config.SummaryReportTime
-	}
-	
-	parts := strings.Split(reportTime, ":")
-	hour, minute := 0, 0
-	if len(parts) == 2 {
-		fmt.Sscanf(parts[0], "%d", &hour)
-		fmt.Sscanf(parts[1], "%d", &minute)
-	}
-
-	// Apply offset: user specifies time in THEIR timezone, we convert to server time
-	// For example: user wants 07:00 local time with offset +1
-	// Server (UTC) should trigger at 06:00 (07:00 - 1 hour offset)
-	offsetHours := time.Duration(pm.config.ReportTimeOffsetHours) * time.Hour
-	nextReport := time.Date(now.Year(), now.Month(), now.Day(), hour, minute, 0, 0, now.Location())
-	nextReport = nextReport.Add(-offsetHours) // Subtract offset to get server time
-	
+	now := pm.getReportTime()
+	clock, _ := time.Parse("15:04", pm.config.SummaryReportTime)
+	next := time.Date(now.Year(), now.Month(), now.Day(), clock.Hour(), clock.Minute(), 0, 0, now.Location())
+	days := 1
 	if pm.config.SummaryReportSchedule == "weekly" {
-		daysUntilMonday := (8 - int(now.Weekday())) % 7
-		if daysUntilMonday == 0 && now.After(nextReport) {
-			daysUntilMonday = 7
-		}
-		nextReport = nextReport.AddDate(0, 0, daysUntilMonday)
-	} else {
-		if now.After(nextReport) {
-			nextReport = nextReport.AddDate(0, 0, 1)
-		}
+		next = next.AddDate(0, 0, (int(time.Monday-now.Weekday())+7)%7)
+		days = 7
 	}
-
-	return nextReport
+	if !next.After(now) {
+		next = next.AddDate(0, 0, days)
+	}
+	return next
 }
 
 // startSummaryReportScheduler starts the summary report scheduler
@@ -797,16 +816,14 @@ func (pm *PingMonitor) startSummaryReportScheduler() {
 		return
 	}
 
-	go func() {
+	pm.runBackground(func() {
 		for {
 			nextReport := pm.getNextReportTime()
 			duration := time.Until(nextReport)
 			
-			// Display with offset for user convenience
-			nextReportDisplay := nextReport.Add(time.Duration(pm.config.ReportTimeOffsetHours) * time.Hour)
-			msg := fmt.Sprintf("📅 Next summary report scheduled for: %s (in %s)", 
-				nextReportDisplay.Format("2006-01-02 15:04:05"), formatDuration(duration))
-			log.Printf(msg)
+			msg := fmt.Sprintf("📅 Next summary report scheduled for: %s (in %s)",
+				nextReport.Format("2006-01-02 15:04:05 -07:00"), formatDuration(duration))
+			log.Print(msg)
 			pm.addLog(msg)
 			
 			// Wait for report time or stop signal
@@ -820,540 +837,284 @@ func (pm *PingMonitor) startSummaryReportScheduler() {
 				return // Graceful shutdown
 			}
 		}
-	}()
+	})
 }
 
-// getRecentIncidents returns incidents from the last X hours for all targets
-func (pm *PingMonitor) getRecentIncidents() []struct {
+type reportIncident struct {
 	TargetName    string
 	TargetAddress string
 	Timestamp     string
 	EventType     string
 	Description   string
 	IsResolved    bool
+	IsPaused      bool
 	Duration      string
-	Value         float64 // latency in ms or packet loss %
+	Value         float64
 	Threshold     float64
-} {
-	pm.mu.RLock()
-	defer pm.mu.RUnlock()
-
-	type Incident struct {
-		TargetName    string
-		TargetAddress string
-		Timestamp     string
-		EventType     string
-		Description   string
-		IsResolved    bool
-		Duration      string
-		Time          time.Time // For sorting
-		Value         float64   // latency in ms or packet loss %
-		Threshold     float64
-	}
-
-	incidents := make([]Incident, 0)
-	cutoffTime := time.Now().Add(-time.Duration(pm.config.RecentIncidentsHours) * time.Hour)
-
-	// Collect incidents from all targets
-	for _, target := range pm.config.Targets {
-		stats, exists := pm.targetStats[target.TargetAddr]
-		if !exists {
-			continue
-		}
-
-		// Track incidents and their resolutions
-		type ProblemEvent struct {
-			Timestamp   time.Time
-			EventType   string
-			Value       float64
-			Threshold   float64
-			Description string
-			Resolved    bool
-			Duration    time.Duration
-		}
-		
-		problemEvents := make([]*ProblemEvent, 0) // Use slice to keep ALL incidents
-		currentProblems := make(map[string]int) // Track index of unresolved problems by type
-
-		// Go through recent events to find problems and resolutions
-		for _, event := range stats.RecentEvents {
-			// Only include events after cutoff time
-			if event.Timestamp.Before(cutoffTime) {
-				continue
-			}
-
-			// Check if it's a problem event
-			if event.EventType == "down" || event.EventType == "high_latency" || event.EventType == "packet_loss" {
-				// Create incident description
-				var description string
-				
-				switch event.EventType {
-				case "down":
-					description = fmt.Sprintf("Target went DOWN")
-				case "high_latency":
-					description = fmt.Sprintf("High latency: %.2fms (threshold: %.0fms)", event.Value, event.Threshold)
-				case "packet_loss":
-					description = fmt.Sprintf("Packet loss: %.0f%% (threshold: %.0f%%)", event.Value, event.Threshold)
-				}
-
-				problem := &ProblemEvent{
-					Timestamp:   event.Timestamp,
-					EventType:   event.EventType,
-					Value:       event.Value,
-					Threshold:   event.Threshold,
-					Description: description,
-					Resolved:    false,
-					Duration:    0,
-				}
-				problemEvents = append(problemEvents, problem)
-				currentProblems[event.EventType] = len(problemEvents) - 1 // Track index of this problem
-			}
-
-			// Check if it's a recovery event and mark the corresponding problem as resolved
-			if event.EventType == "up" {
-				if idx, exists := currentProblems["down"]; exists && !problemEvents[idx].Resolved {
-					problemEvents[idx].Resolved = true
-					problemEvents[idx].Duration = event.Duration
-					delete(currentProblems, "down") // Remove from tracking
-				}
-			}
-			if event.EventType == "latency_normal" {
-				if idx, exists := currentProblems["high_latency"]; exists && !problemEvents[idx].Resolved {
-					problemEvents[idx].Resolved = true
-					problemEvents[idx].Duration = event.Duration
-					delete(currentProblems, "high_latency") // Remove from tracking
-				}
-			}
-			if event.EventType == "packet_loss_normal" {
-				if idx, exists := currentProblems["packet_loss"]; exists && !problemEvents[idx].Resolved {
-					problemEvents[idx].Resolved = true
-					problemEvents[idx].Duration = event.Duration
-					delete(currentProblems, "packet_loss") // Remove from tracking
-				}
-			}
-		}
-
-		// Add collected incidents
-		for _, problem := range problemEvents {
-			eventTime := problem.Timestamp.Add(time.Duration(pm.config.ReportTimeOffsetHours) * time.Hour)
-			
-			durationStr := ""
-			if problem.Resolved {
-				durationStr = formatDuration(problem.Duration)
-			}
-
-			incidents = append(incidents, Incident{
-				TargetName:    target.Name,
-				TargetAddress: target.TargetAddr,
-				Timestamp:     eventTime.Format("2006-01-02 15:04:05"),
-				EventType:     problem.EventType,
-				Description:   problem.Description,
-				IsResolved:    problem.Resolved,
-				Duration:      durationStr,
-				Time:          problem.Timestamp,
-				Value:         problem.Value,
-				Threshold:     problem.Threshold,
-			})
-		}
-	}
-
-	// Sort by time (most recent first)
-	sort.Slice(incidents, func(i, j int) bool {
-		return incidents[i].Time.After(incidents[j].Time)
-	})
-
-	// Convert to return type (without Time field)
-	result := make([]struct {
-		TargetName    string
-		TargetAddress string
-		Timestamp     string
-		EventType     string
-		Description   string
-		IsResolved    bool
-		Duration      string
-		Value         float64
-		Threshold     float64
-	}, len(incidents))
-
-	for i, inc := range incidents {
-		result[i].TargetName = inc.TargetName
-		result[i].TargetAddress = inc.TargetAddress
-		result[i].Timestamp = inc.Timestamp
-		result[i].EventType = inc.EventType
-		result[i].Description = inc.Description
-		result[i].IsResolved = inc.IsResolved
-		result[i].Duration = inc.Duration
-		result[i].Value = inc.Value
-		result[i].Threshold = inc.Threshold
-	}
-
-	return result
+	at            time.Time
+	recovered     time.Time
 }
 
-// getIncidentsSummary calculates summary statistics for recent incidents
-func (pm *PingMonitor) getIncidentsSummary(hoursBack int) map[string]interface{} {
-	pm.mu.RLock()
-	defer pm.mu.RUnlock()
-
-	cutoffTime := time.Now().Add(-time.Duration(hoursBack) * time.Hour)
-	
-	totalIncidents := 0
-	resolvedCount := 0
-	downtimeCount := 0
-	highLatencyCount := 0
-	packetLossCount := 0
-	
-	var totalDuration float64
-	var firstIncidentTime time.Time
-	var lastResolvedTime time.Time
-	
-	// Track durations by incident type for average calculation
-	downtimeDurations := make([]float64, 0)
-	highLatencyDurations := make([]float64, 0)
-	packetLossDurations := make([]float64, 0)
-	
-	type ProblemEvent struct {
-		Timestamp   time.Time
-		EventType   string
-		Value       float64
-		Threshold   float64
-		Description string
-		Resolved    bool
-		Duration    time.Duration
-	}
-	
-	type TargetBreakdown struct {
-		Name                     string
-		TotalCount               int
-		DownCount                int
-		HighLatencyCount         int
-		PacketLossCount          int
-		ResolvedCount            int
-		TotalDuration            float64 // in seconds
-		AvgResolution            string
-		DownDurations            []float64 // durations for down incidents
-		HighLatencyDurations     []float64 // durations for high latency incidents
-		PacketLossDurations      []float64 // durations for packet loss incidents
-		AvgDownResolution        string
-		AvgHighLatencyResolution string
-		AvgPacketLossResolution  string
-		// High latency metrics
-		HighLatencyValues        []float64 // latency values in ms
-		MinHighLatency           float64
-		MaxHighLatency           float64
-		AvgHighLatency           float64
-		// Packet loss metrics
-		PacketLossValues         []float64 // packet loss percentages
-		MaxPacketLoss            float64
-		AvgPacketLoss            float64
-		// Time tracking
-		FirstIncident            string
-		LastResolved             string
-		TotalDurationStr         string
-	}
-	
-	targetBreakdowns := make(map[string]*TargetBreakdown)
-	
-	// Process all targets' events
-	for _, target := range pm.config.Targets {
-		stats, exists := pm.targetStats[target.TargetAddr]
-		if !exists {
+// getRecentIncidents pairs recoveries with their starts before applying the
+// reporting window. Start events may have expired from the retained history.
+func (s reportSnapshot) getRecentIncidents() []reportIncident {
+	var incidents []reportIncident
+	cutoff := s.cutoff()
+	zone := s.config.reportLocation()
+	for _, target := range s.config.Targets {
+		addr := target.TargetAddr
+		stats := s.targetStats[addr]
+		if stats == nil {
 			continue
 		}
 
-		problemEvents := make([]*ProblemEvent, 0)
-		currentProblems := make(map[string]int)
+		add := func(start EventRecord, recovered time.Time) {
+			incident := reportIncident{
+				TargetName:    target.Name,
+				TargetAddress: addr,
+				Timestamp:     start.Timestamp.In(zone).Format("2006-01-02 15:04:05"),
+				EventType:     start.EventType,
+				Description:   formatEvent(start),
+				Value:         start.Value,
+				Threshold:     start.Threshold,
+				at:            start.Timestamp,
+				recovered:     recovered,
+				IsResolved:    !recovered.IsZero(),
+				IsPaused:      s.disabled[addr] && recovered.IsZero(),
+			}
+			// A reconstructed start has no retained latency or loss reading.
+			if start.Value == 0 {
+				switch start.EventType {
+				case "high_latency":
+					incident.Description = "High latency"
+				case "packet_loss":
+					incident.Description = "Packet loss"
+				}
+			}
+			if start.Timestamp.IsZero() {
+				incident.Timestamp = "Start time unknown"
+			}
+			if incident.IsResolved {
+				incident.Duration = formatDuration(recovered.Sub(start.Timestamp))
+			}
+			incidents = append(incidents, incident)
+		}
 
+		open := make(map[string]EventRecord)
 		for _, event := range stats.RecentEvents {
-			if event.Timestamp.Before(cutoffTime) {
+			var kind string
+			switch event.EventType {
+			case "down", "high_latency", "packet_loss":
+				open[event.EventType] = event
+				continue
+			case "up":
+				kind = "down"
+			case "latency_normal":
+				kind = "high_latency"
+			case "packet_loss_normal":
+				kind = "packet_loss"
+			default:
 				continue
 			}
 
-			// Check if it's a problem event
-			if event.EventType == "down" || event.EventType == "high_latency" || event.EventType == "packet_loss" {
-				var description string
-				switch event.EventType {
-				case "down":
-					description = "Target went DOWN"
-				case "high_latency":
-					description = fmt.Sprintf("High latency: %.2fms (threshold: %.0fms)", event.Value, event.Threshold)
-				case "packet_loss":
-					description = fmt.Sprintf("Packet loss: %.0f%% (threshold: %.0f%%)", event.Value, event.Threshold)
-				}
-
-				problem := &ProblemEvent{
-					Timestamp:   event.Timestamp,
-					EventType:   event.EventType,
-					Value:       event.Value,
-					Threshold:   event.Threshold,
-					Description: description,
-					Resolved:    false,
-					Duration:    0,
-				}
-				problemEvents = append(problemEvents, problem)
-				currentProblems[event.EventType] = len(problemEvents) - 1
+			start, found := open[kind]
+			delete(open, kind)
+			if event.Timestamp.Before(cutoff) || event.Timestamp.After(s.now) {
+				continue
 			}
-
-			// Check if it's a recovery event
-			if event.EventType == "up" {
-				if idx, exists := currentProblems["down"]; exists && !problemEvents[idx].Resolved {
-					problemEvents[idx].Resolved = true
-					problemEvents[idx].Duration = event.Duration
-					delete(currentProblems, "down")
-				}
+			if !found {
+				start = EventRecord{EventType: kind, Timestamp: event.Timestamp.Add(-max(0, event.Duration))}
 			}
-			if event.EventType == "latency_normal" {
-				if idx, exists := currentProblems["high_latency"]; exists && !problemEvents[idx].Resolved {
-					problemEvents[idx].Resolved = true
-					problemEvents[idx].Duration = event.Duration
-					delete(currentProblems, "high_latency")
-				}
-			}
-			if event.EventType == "packet_loss_normal" {
-				if idx, exists := currentProblems["packet_loss"]; exists && !problemEvents[idx].Resolved {
-					problemEvents[idx].Resolved = true
-					problemEvents[idx].Duration = event.Duration
-					delete(currentProblems, "packet_loss")
-				}
-			}
+			add(start, event.Timestamp)
 		}
 
-		// Count incidents by type and resolution status
-		for _, problem := range problemEvents {
-			totalIncidents++
-			
-			// Track first incident time (earliest)
-			if firstIncidentTime.IsZero() || problem.Timestamp.Before(firstIncidentTime) {
-				firstIncidentTime = problem.Timestamp
+		// Prefer a matching retained reading, and add each active state only
+		// once, even when its original start predates the reporting period.
+		for _, active := range s.active[addr] {
+			if event, ok := open[active.EventType]; ok && (active.Timestamp.IsZero() || event.Timestamp.Equal(active.Timestamp)) {
+				active = event
 			}
-			
-			// Initialize target breakdown if not exists
-			if targetBreakdowns[target.Name] == nil {
-				targetBreakdowns[target.Name] = &TargetBreakdown{
-					Name:                 target.Name,
-					DownDurations:        make([]float64, 0),
-					HighLatencyDurations: make([]float64, 0),
-					PacketLossDurations:  make([]float64, 0),
-					HighLatencyValues:    make([]float64, 0),
-					PacketLossValues:     make([]float64, 0),
-				}
-			}
-			
-			// Track per-target first incident time (need to parse as we're comparing strings later)
-			targetFirstTime := problem.Timestamp
-			if targetBreakdowns[target.Name].FirstIncident == "" || problem.Timestamp.Before(targetFirstTime) {
-				targetBreakdowns[target.Name].FirstIncident = problem.Timestamp.Add(time.Duration(pm.config.ReportTimeOffsetHours) * time.Hour).Format("2006-01-02 15:04:05")
-			}
-			
-			// Update target breakdown counts
-			targetBreakdowns[target.Name].TotalCount++
-			
-			if problem.Resolved {
-				resolvedCount++
-				durationSeconds := problem.Duration.Seconds()
-				totalDuration += durationSeconds
-				
-				// Track last resolved time (when the problem was resolved)
-				resolvedTime := problem.Timestamp.Add(problem.Duration)
-				if lastResolvedTime.IsZero() || resolvedTime.After(lastResolvedTime) {
-					lastResolvedTime = resolvedTime
-				}
-				
-				// Track per target
-				targetBreakdowns[target.Name].ResolvedCount++
-				targetBreakdowns[target.Name].TotalDuration += durationSeconds
-				
-				// Track per-target last resolved time
-				targetBreakdowns[target.Name].LastResolved = resolvedTime.Add(time.Duration(pm.config.ReportTimeOffsetHours) * time.Hour).Format("2006-01-02 15:04:05")
-				
-				// Track per incident type globally
-				switch problem.EventType {
-				case "down":
-					downtimeDurations = append(downtimeDurations, durationSeconds)
-					targetBreakdowns[target.Name].DownDurations = append(targetBreakdowns[target.Name].DownDurations, durationSeconds)
-				case "high_latency":
-					highLatencyDurations = append(highLatencyDurations, durationSeconds)
-					targetBreakdowns[target.Name].HighLatencyDurations = append(targetBreakdowns[target.Name].HighLatencyDurations, durationSeconds)
-				case "packet_loss":
-					packetLossDurations = append(packetLossDurations, durationSeconds)
-					targetBreakdowns[target.Name].PacketLossDurations = append(targetBreakdowns[target.Name].PacketLossDurations, durationSeconds)
-				}
-			}
-			
-			switch problem.EventType {
-			case "down":
-				downtimeCount++
-				targetBreakdowns[target.Name].DownCount++
-			case "high_latency":
-				highLatencyCount++
-				targetBreakdowns[target.Name].HighLatencyCount++
-				// Track latency value in ms
-				targetBreakdowns[target.Name].HighLatencyValues = append(targetBreakdowns[target.Name].HighLatencyValues, problem.Value)
-			case "packet_loss":
-				packetLossCount++
-				targetBreakdowns[target.Name].PacketLossCount++
-				// Track packet loss percentage
-				targetBreakdowns[target.Name].PacketLossValues = append(targetBreakdowns[target.Name].PacketLossValues, problem.Value)
+			delete(open, active.EventType)
+			add(active, time.Time{})
+		}
+		for _, start := range open {
+			if !start.Timestamp.Before(cutoff) && !start.Timestamp.After(s.now) {
+				add(start, time.Time{})
 			}
 		}
 	}
 
-	// Calculate average resolution time
-	avgResolution := "N/A"
-	if resolvedCount > 0 {
-		avgSeconds := totalDuration / float64(resolvedCount)
-		avgResolution = fmt.Sprintf("%.0fs", avgSeconds)
+	sort.Slice(incidents, func(i, j int) bool {
+		return incidents[i].at.After(incidents[j].at)
+	})
+	return incidents
+}
+
+// Resolution averages describe complete incidents. Totals only include the
+// part of each resolved incident within the report's time window.
+type incidentTotals struct {
+	count, resolved     int
+	resolution, overlap time.Duration
+	readings            int
+	min, max, sum       float64
+}
+
+func (t *incidentTotals) add(incident reportIncident, cutoff time.Time) {
+	t.count++
+	if incident.IsResolved {
+		t.resolved++
+		start := incident.at
+		t.resolution += max(0, incident.recovered.Sub(start))
+		if start.Before(cutoff) {
+			start = cutoff
+		}
+		t.overlap += max(0, incident.recovered.Sub(start))
+	}
+	if incident.Value > 0 {
+		if t.readings == 0 || incident.Value < t.min {
+			t.min = incident.Value
+		}
+		t.max = max(t.max, incident.Value)
+		t.sum += incident.Value
+		t.readings++
+	}
+}
+
+func (t incidentTotals) averageResolution() string {
+	if t.resolved == 0 {
+		return "N/A"
+	}
+	return fmt.Sprintf("%.0fs", t.resolution.Seconds()/float64(t.resolved))
+}
+
+func (t incidentTotals) averageReading() float64 {
+	if t.readings == 0 {
+		return 0
+	}
+	return t.sum / float64(t.readings)
+}
+
+type incidentBreakdown struct {
+	Name                     string
+	TotalCount               int
+	DownCount                int
+	HighLatencyCount         int
+	PacketLossCount          int
+	FirstIncident            string
+	LastResolved             string
+	TotalDurationStr         string
+	AvgResolution            string
+	AvgDownResolution        string
+	AvgHighLatencyResolution string
+	AvgPacketLossResolution  string
+	MinHighLatency           float64
+	MaxHighLatency           float64
+	AvgHighLatency           float64
+	MaxPacketLoss            float64
+	AvgPacketLoss            float64
+}
+
+type incidentGroup struct {
+	all, down, latency, loss incidentTotals
+	first, last              time.Time
+}
+
+func (g *incidentGroup) add(incident reportIncident, cutoff time.Time) {
+	g.all.add(incident, cutoff)
+	switch incident.EventType {
+	case "down":
+		g.down.add(incident, cutoff)
+	case "high_latency":
+		g.latency.add(incident, cutoff)
+	case "packet_loss":
+		g.loss.add(incident, cutoff)
+	}
+	if !incident.at.IsZero() && (g.first.IsZero() || incident.at.Before(g.first)) {
+		g.first = incident.at
+	}
+	if incident.recovered.After(g.last) {
+		g.last = incident.recovered
+	}
+}
+
+func (g *incidentGroup) breakdown(name string, zone *time.Location) incidentBreakdown {
+	b := incidentBreakdown{
+		Name:                     name,
+		TotalCount:               g.all.count,
+		DownCount:                g.down.count,
+		HighLatencyCount:         g.latency.count,
+		PacketLossCount:          g.loss.count,
+		AvgResolution:            g.all.averageResolution(),
+		AvgDownResolution:        g.down.averageResolution(),
+		AvgHighLatencyResolution: g.latency.averageResolution(),
+		AvgPacketLossResolution:  g.loss.averageResolution(),
+		MinHighLatency:           g.latency.min,
+		MaxHighLatency:           g.latency.max,
+		AvgHighLatency:           g.latency.averageReading(),
+		MaxPacketLoss:            g.loss.max,
+		AvgPacketLoss:            g.loss.averageReading(),
+	}
+	if !g.first.IsZero() {
+		b.FirstIncident = g.first.In(zone).Format("2006-01-02 15:04:05")
+	}
+	if !g.last.IsZero() {
+		b.LastResolved = g.last.In(zone).Format("2006-01-02 15:04:05")
+	}
+	if g.all.resolved > 0 {
+		b.TotalDurationStr = formatDuration(g.all.overlap)
+	}
+	return b
+}
+
+func (s reportSnapshot) getIncidentsSummary() map[string]interface{} {
+	return s.summarizeIncidents(s.getRecentIncidents())
+}
+
+func (s reportSnapshot) summarizeIncidents(incidents []reportIncident) map[string]interface{} {
+	cutoff := s.cutoff()
+	zone := s.config.reportLocation()
+	var overall incidentGroup
+	byTarget := make(map[string]*incidentGroup)
+	for _, incident := range incidents {
+		overall.add(incident, cutoff)
+		name := incident.TargetName
+		if byTarget[name] == nil {
+			byTarget[name] = &incidentGroup{}
+		}
+		byTarget[name].add(incident, cutoff)
 	}
 
-	// Calculate resolution percentage
-	resolvedPercent := 0
-	if totalIncidents > 0 {
-		resolvedPercent = (resolvedCount * 100) / totalIncidents
-	}
-
-	// Get all affected targets sorted by incident count (most affected first)
-	topTargets := make([]*TargetBreakdown, 0)
-	for _, breakdown := range targetBreakdowns {
-		// Calculate avg resolution time for this target (overall)
-		if breakdown.ResolvedCount > 0 {
-			avgSeconds := breakdown.TotalDuration / float64(breakdown.ResolvedCount)
-			breakdown.AvgResolution = fmt.Sprintf("%.0fs", avgSeconds)
-		} else {
-			breakdown.AvgResolution = "N/A"
-		}
-		
-		// Calculate avg resolution time per incident type for this target
-		if len(breakdown.DownDurations) > 0 {
-			var sum float64
-			for _, d := range breakdown.DownDurations {
-				sum += d
-			}
-			breakdown.AvgDownResolution = fmt.Sprintf("%.0fs", sum/float64(len(breakdown.DownDurations)))
-		} else {
-			breakdown.AvgDownResolution = "N/A"
-		}
-		
-		if len(breakdown.HighLatencyDurations) > 0 {
-			var sum float64
-			for _, d := range breakdown.HighLatencyDurations {
-				sum += d
-			}
-			breakdown.AvgHighLatencyResolution = fmt.Sprintf("%.0fs", sum/float64(len(breakdown.HighLatencyDurations)))
-		} else {
-			breakdown.AvgHighLatencyResolution = "N/A"
-		}
-		
-		if len(breakdown.PacketLossDurations) > 0 {
-			var sum float64
-			for _, d := range breakdown.PacketLossDurations {
-				sum += d
-			}
-			breakdown.AvgPacketLossResolution = fmt.Sprintf("%.0fs", sum/float64(len(breakdown.PacketLossDurations)))
-		} else {
-			breakdown.AvgPacketLossResolution = "N/A"
-		}
-		
-		// Calculate high latency metrics (min, max, avg in ms)
-		if len(breakdown.HighLatencyValues) > 0 {
-			breakdown.MinHighLatency = breakdown.HighLatencyValues[0]
-			breakdown.MaxHighLatency = breakdown.HighLatencyValues[0]
-			var sum float64
-			for _, val := range breakdown.HighLatencyValues {
-				if val < breakdown.MinHighLatency {
-					breakdown.MinHighLatency = val
-				}
-				if val > breakdown.MaxHighLatency {
-					breakdown.MaxHighLatency = val
-				}
-				sum += val
-			}
-			breakdown.AvgHighLatency = sum / float64(len(breakdown.HighLatencyValues))
-		}
-		
-		// Calculate packet loss metrics (max, avg in %)
-		if len(breakdown.PacketLossValues) > 0 {
-			breakdown.MaxPacketLoss = breakdown.PacketLossValues[0]
-			var sum float64
-			for _, val := range breakdown.PacketLossValues {
-				if val > breakdown.MaxPacketLoss {
-					breakdown.MaxPacketLoss = val
-				}
-				sum += val
-			}
-			breakdown.AvgPacketLoss = sum / float64(len(breakdown.PacketLossValues))
-		}
-		
-		// Calculate total duration string for this target
-		if breakdown.ResolvedCount > 0 {
-			breakdown.TotalDurationStr = formatDuration(time.Duration(breakdown.TotalDuration * float64(time.Second)))
-		}
-		
-		topTargets = append(topTargets, breakdown)
+	topTargets := make([]incidentBreakdown, 0, len(byTarget))
+	for name, group := range byTarget {
+		topTargets = append(topTargets, group.breakdown(name, zone))
 	}
 	sort.Slice(topTargets, func(i, j int) bool {
+		if topTargets[i].TotalCount == topTargets[j].TotalCount {
+			return topTargets[i].Name < topTargets[j].Name
+		}
 		return topTargets[i].TotalCount > topTargets[j].TotalCount
 	})
 
-	// Calculate average resolution time by incident type
-	avgDowntimeResolution := "N/A"
-	if len(downtimeDurations) > 0 {
-		var sum float64
-		for _, d := range downtimeDurations {
-			sum += d
-		}
-		avgDowntimeResolution = fmt.Sprintf("%.0fs", sum/float64(len(downtimeDurations)))
+	total := overall.breakdown("", zone)
+	resolvedPercent := 0
+	if total.TotalCount > 0 {
+		resolvedPercent = overall.all.resolved * 100 / total.TotalCount
 	}
-	
-	avgHighLatencyResolution := "N/A"
-	if len(highLatencyDurations) > 0 {
-		var sum float64
-		for _, d := range highLatencyDurations {
-			sum += d
-		}
-		avgHighLatencyResolution = fmt.Sprintf("%.0fs", sum/float64(len(highLatencyDurations)))
-	}
-	
-	avgPacketLossResolution := "N/A"
-	if len(packetLossDurations) > 0 {
-		var sum float64
-		for _, d := range packetLossDurations {
-			sum += d
-		}
-		avgPacketLossResolution = fmt.Sprintf("%.0fs", sum/float64(len(packetLossDurations)))
-	}
-
-	// Format first incident and last resolved times
-	firstIncidentStr := ""
-	if !firstIncidentTime.IsZero() {
-		firstIncidentStr = firstIncidentTime.Add(time.Duration(pm.config.ReportTimeOffsetHours) * time.Hour).Format("2006-01-02 15:04:05")
-	}
-	
-	lastResolvedStr := ""
-	if !lastResolvedTime.IsZero() {
-		lastResolvedStr = lastResolvedTime.Add(time.Duration(pm.config.ReportTimeOffsetHours) * time.Hour).Format("2006-01-02 15:04:05")
-	}
-	
-	// Calculate total duration as sum of all resolved incident durations
-	totalDurationStr := ""
-	if resolvedCount > 0 {
-		// totalDuration already contains the sum of all resolved incident durations
-		totalDurationStr = formatDuration(time.Duration(totalDuration * float64(time.Second)))
-	}
-
 	return map[string]interface{}{
-		"TotalIncidents":           totalIncidents,
-		"ResolvedCount":            resolvedCount,
+		"TotalIncidents":           total.TotalCount,
+		"ResolvedCount":            overall.all.resolved,
 		"ResolvedPercent":          resolvedPercent,
-		"DowntimeCount":            downtimeCount,
-		"HighLatencyCount":         highLatencyCount,
-		"PacketLossCount":          packetLossCount,
-		"AvgResolution":            avgResolution,
-		"AvgDowntimeResolution":    avgDowntimeResolution,
-		"AvgHighLatencyResolution": avgHighLatencyResolution,
-		"AvgPacketLossResolution":  avgPacketLossResolution,
-		"FirstIncident":            firstIncidentStr,
-		"LastResolved":             lastResolvedStr,
-		"TotalDuration":            totalDurationStr,
+		"DowntimeCount":            total.DownCount,
+		"HighLatencyCount":         total.HighLatencyCount,
+		"PacketLossCount":          total.PacketLossCount,
+		"AvgResolution":            total.AvgResolution,
+		"AvgDowntimeResolution":    total.AvgDownResolution,
+		"AvgHighLatencyResolution": total.AvgHighLatencyResolution,
+		"AvgPacketLossResolution":  total.AvgPacketLossResolution,
+		"FirstIncident":            total.FirstIncident,
+		"LastResolved":             total.LastResolved,
+		"TotalDuration":            total.TotalDurationStr,
+		"TotalDowntime":            overall.down.overlap,
 		"TopTargets":               topTargets,
 	}
 }

@@ -31,6 +31,7 @@ var charts = {
 };
 
 var cachedData = null;
+var latestRequest = 0;
 
 // Check if target matches current filter (search + dropdown)
 function targetMatchesFilter(target) {
@@ -97,12 +98,52 @@ function hideLoading() {
 	}
 }
 
-// Fetch latency data
-async function fetchData() {
+function selectedHours() {
 	var hoursSelect = document.getElementById('hoursSelect');
-	var hours = hoursSelect ? hoursSelect.value : 12;
+	return hoursSelect ? Number(hoursSelect.value) : 12;
+}
+
+function showCharts(visible) {
+	Object.keys(charts).forEach(function(name) {
+		if (!visible) destroyChart(name);
+		var container = document.getElementById(name + 'ChartContainer');
+		if (container) container.style.display = visible ? 'block' : 'none';
+	});
+}
+
+function clearHistory() {
+	cachedData = null;
+	showCharts(false);
+	['matchInfo', 'noDataMessage'].forEach(function(id) {
+		var el = document.getElementById(id);
+		if (el) el.style.display = 'none';
+	});
+	['avgLatency', 'p50Latency', 'p95Latency', 'p99Latency', 'jitter', 'dataPoints', 'successRate'].forEach(function(id) {
+		var el = document.getElementById(id);
+		if (el) el.textContent = '--';
+	});
+}
+
+function setHistoryError(message) {
+	var el = document.getElementById('historyError');
+	if (el) {
+		el.hidden = !message;
+		el.textContent = message;
+	}
+}
+
+// Manual and automatic refreshes can overlap, including during JSON decoding.
+async function fetchData() {
+	var request = ++latestRequest;
+	var hours = selectedHours();
+	if (!cachedData || cachedData.hours !== hours) {
+		clearHistory();
+		setHistoryError('');
+	}
+	showLoading();
 	try {
 		var response = await fetch('/api/latency-history?hours=' + hours);
+		if (request !== latestRequest) return null;
 		
 		// Handle authentication errors - redirect to login
 		if (response.status === 401) {
@@ -114,11 +155,22 @@ async function fetchData() {
 			throw new Error('HTTP ' + response.status);
 		}
 		
-		cachedData = await response.json();
-		return cachedData;
+		var data = await response.json();
+		if (request !== latestRequest) return null;
+		if (data.hours !== hours || !Array.isArray(data.targets)) throw new Error('Unexpected history response');
+		setHistoryError('');
+		cachedData = data;
+		return data;
 	} catch (error) {
-		console.error('Failed to fetch data:', error);
+		if (request === latestRequest) {
+			console.error('Failed to fetch data:', error);
+			setHistoryError(cachedData
+				? 'Refresh failed. Showing previously loaded data for this range.'
+				: 'Could not load data for this time range. Try Refresh again.');
+		}
 		return null;
+	} finally {
+		if (request === latestRequest) hideLoading();
 	}
 }
 
@@ -147,18 +199,17 @@ function updateStats(data) {
 		document.getElementById('p95Latency').textContent = percentile(allPoints, 95).toFixed(1);
 		document.getElementById('p99Latency').textContent = percentile(allPoints, 99).toFixed(1);
 		document.getElementById('jitter').textContent = standardDeviation(allPoints).toFixed(1);
-		document.getElementById('dataPoints').textContent = allPoints.length.toLocaleString();
 	} else {
 		document.getElementById('avgLatency').textContent = '--';
 		document.getElementById('p50Latency').textContent = '--';
 		document.getElementById('p95Latency').textContent = '--';
 		document.getElementById('p99Latency').textContent = '--';
 		document.getElementById('jitter').textContent = '--';
-		document.getElementById('dataPoints').textContent = '0';
 	}
 	
-	var successRate = totalPoints > 0 ? (successfulPoints / totalPoints * 100) : 0;
-	document.getElementById('successRate').textContent = successRate.toFixed(1);
+	document.getElementById('dataPoints').textContent = totalPoints.toLocaleString();
+	document.getElementById('successRate').textContent = totalPoints > 0
+		? (successfulPoints / totalPoints * 100).toFixed(1) : '--';
 }
 
 // Reset zoom for a specific chart
@@ -223,7 +274,7 @@ function exportToJSON(data) {
 	// Filter targets based on current filter
 	var filteredData = {
 		exported_at: new Date().toISOString(),
-		time_range_hours: document.getElementById('hoursSelect') ? document.getElementById('hoursSelect').value : 24,
+		time_range_hours: data.hours,
 		targets: data.targets.filter(function(target) {
 			return targetMatchesFilter(target);
 		}).map(function(target) {
@@ -300,7 +351,8 @@ function getBaseChartOptions() {
 	return {
 		responsive: true,
 		maintainAspectRatio: false,
-		interaction: { intersect: false, mode: 'index' },
+		// Staggered checks and dropped probes make array indexes incomparable.
+		interaction: { intersect: false, mode: 'nearest', axis: 'x' },
 		plugins: {
 			legend: {
 				display: false,
@@ -536,17 +588,19 @@ function createDistributionChart(data) {
 	if (!ctx) return;
 	
 	var allLatencies = [];
+	var max = 0;
 	data.targets.forEach(function(target) {
 		if (!targetMatchesFilter(target)) return;
 		target.points.forEach(function(p) {
-			if (p.success) allLatencies.push(p.latency_ms);
+			if (!p.success) return;
+			allLatencies.push(p.latency_ms);
+			max = Math.max(max, p.latency_ms);
 		});
 	});
 	
 	if (allLatencies.length === 0) return;
 	
 	// Create histogram buckets
-	var max = Math.max.apply(null, allLatencies);
 	var bucketSize = Math.max(10, Math.ceil(max / 15));
 	var buckets = {};
 	
@@ -712,29 +766,25 @@ function createComparisonChart(data) {
 	
 	var labels = [];
 	var avgLatencies = [];
-	var uptimes = [];
-	var bgColors = [];
+	var successRates = [];
 	
-	data.targets.forEach(function(target, index) {
+	data.targets.forEach(function(target) {
 		if (!targetMatchesFilter(target)) return;
 		
 		var successCount = 0;
 		var latencySum = 0;
-		var latencyCount = 0;
 		
 		target.points.forEach(function(p) {
 			if (p.success) {
 				successCount++;
 				latencySum += p.latency_ms;
-				latencyCount++;
 			}
 		});
 		
 		var label = formatTargetLabel(target);
 		labels.push(label.length > 20 ? label.substring(0, 20) + '...' : label);
-		avgLatencies.push(latencyCount > 0 ? latencySum / latencyCount : 0);
-		uptimes.push(target.points.length > 0 ? (successCount / target.points.length) * 100 : 0);
-		bgColors.push(colors[index % colors.length]);
+		avgLatencies.push(successCount > 0 ? latencySum / successCount : null);
+		successRates.push(target.points.length > 0 ? (successCount / target.points.length) * 100 : null);
 	});
 	
 	charts.comparison = new Chart(ctx, {
@@ -742,8 +792,8 @@ function createComparisonChart(data) {
 		data: {
 			labels: labels,
 			datasets: [
-				{ label: 'Avg Latency (ms)', data: avgLatencies, backgroundColor: '#667eea', borderRadius: 4, yAxisID: 'y' },
-				{ label: 'Uptime (%)', data: uptimes, backgroundColor: '#48bb78', borderRadius: 4, yAxisID: 'y1' }
+				{ label: 'Avg Latency (ms)', data: avgLatencies, backgroundColor: '#667eea', borderRadius: 4, xAxisID: 'x' },
+				{ label: 'Probe success (%)', data: successRates, backgroundColor: '#48bb78', borderRadius: 4, xAxisID: 'x1' }
 			]
 		},
 		options: {
@@ -757,7 +807,7 @@ function createComparisonChart(data) {
 			scales: {
 				x: { beginAtZero: true, grid: { color: '#404040' }, ticks: { color: '#b0b0b0' } },
 				y: { grid: { color: '#404040' }, ticks: { color: '#b0b0b0', font: { size: 10 } } },
-				y1: { position: 'right', beginAtZero: true, max: 100, grid: { display: false }, ticks: { color: '#48bb78' } }
+				x1: { position: 'top', min: 0, max: 100, grid: { display: false }, ticks: { color: '#48bb78' } }
 			}
 		}
 	});
@@ -774,16 +824,25 @@ function createHeatmapChart(data) {
 	var timeLabels = [];
 	var heatmapData = [];
 	
-	// 30-minute time buckets
+	// Align the labels and samples to the same half-hour boundaries. Both
+	// ends of the requested range can be partial buckets.
 	var bucketSize = 30 * 60 * 1000;
 	var now = Date.now();
-	var hoursSelect = document.getElementById('hoursSelect');
-	var hours = hoursSelect ? parseInt(hoursSelect.value) : 24;
-	var startTime = now - (hours * 60 * 60 * 1000);
-	
-	// Generate time labels
-	for (var t = startTime; t < now; t += bucketSize) {
-		timeLabels.push(new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }));
+	var hours = data.hours || selectedHours();
+	var startTime = Math.floor((now - hours * 3600000) / bucketSize) * bucketSize;
+
+	// Identify the date on long ranges and distinguish repeated local hours.
+	var labelOptions = { hour: '2-digit', minute: '2-digit', hour12: false };
+	if (hours >= 24) {
+		labelOptions.month = 'short';
+		labelOptions.day = 'numeric';
+	}
+	if (new Date(startTime).getTimezoneOffset() !== new Date(now).getTimezoneOffset()) {
+		labelOptions.timeZoneName = 'shortOffset';
+	}
+	var formatTime = new Intl.DateTimeFormat(undefined, labelOptions);
+	for (var t = startTime; t <= now; t += bucketSize) {
+		timeLabels.push(formatTime.format(t));
 	}
 	
 	data.targets.forEach(function(target) {
@@ -792,25 +851,18 @@ function createHeatmapChart(data) {
 		var label = formatTargetLabel(target);
 		targets.push(label.length > 15 ? label.substring(0, 15) + '...' : label);
 		
-		var buckets = {};
+		var totals = new Array(timeLabels.length).fill(0);
+		var counts = new Array(timeLabels.length).fill(0);
 		target.points.forEach(function(p) {
 			if (!p.success) return;
-			var bucketKey = Math.floor(new Date(p.timestamp).getTime() / bucketSize) * bucketSize;
-			if (!buckets[bucketKey]) buckets[bucketKey] = [];
-			buckets[bucketKey].push(p.latency_ms);
+			var index = Math.floor((Date.parse(p.timestamp) - startTime) / bucketSize);
+			if (index < 0 || index >= totals.length) return;
+			totals[index] += p.latency_ms;
+			counts[index]++;
 		});
-		
-		var rowData = [];
-		for (var t = startTime; t < now; t += bucketSize) {
-			var key = Math.floor(t / bucketSize) * bucketSize;
-			if (buckets[key] && buckets[key].length > 0) {
-				var avg = buckets[key].reduce(function(a, b) { return a + b; }, 0) / buckets[key].length;
-				rowData.push(avg);
-			} else {
-				rowData.push(null);
-			}
-		}
-		heatmapData.push(rowData);
+		heatmapData.push(totals.map(function(total, i) {
+			return counts[i] ? total / counts[i] : null;
+		}));
 	});
 	
 	if (targets.length === 0) return;
@@ -818,10 +870,6 @@ function createHeatmapChart(data) {
 	// Create datasets for stacked bar (simulating heatmap)
 	var datasets = [];
 	targets.forEach(function(targetName, targetIndex) {
-		var data = heatmapData[targetIndex].map(function(val, timeIndex) {
-			return val !== null ? { x: timeLabels[timeIndex], y: targetName, v: val } : null;
-		}).filter(function(d) { return d !== null; });
-		
 		// Create color based on latency
 		datasets.push({
 			label: targetName,
@@ -875,6 +923,7 @@ function updateCharts(data) {
 	
 	// Use requestAnimationFrame to ensure loading bar is visible
 	requestAnimationFrame(function() {
+		if (data !== cachedData) return;
 		// Count matches
 		var matchCount = 0;
 		var totalPoints = 0;
@@ -890,25 +939,12 @@ function updateCharts(data) {
 		
 		// Show/hide no data message
 		var noDataMsg = document.getElementById('noDataMessage');
-		var containers = ['latencyChartContainer', 'packetLossChartContainer', 'percentilesChartContainer',
-			'successRateChartContainer', 'distributionChartContainer', 'jitterChartContainer',
-			'hourlyPatternChartContainer', 'comparisonChartContainer', 'heatmapChartContainer'];
-		
+		showCharts(totalPoints > 0);
+		if (noDataMsg) noDataMsg.style.display = totalPoints === 0 ? 'block' : 'none';
 		if (totalPoints === 0) {
-			if (noDataMsg) noDataMsg.style.display = 'block';
-			containers.forEach(function(id) {
-				var el = document.getElementById(id);
-				if (el) el.style.display = 'none';
-			});
 			updateStats(data);
 			hideLoading();
 			return;
-		} else {
-			if (noDataMsg) noDataMsg.style.display = 'none';
-			containers.forEach(function(id) {
-				var el = document.getElementById(id);
-				if (el) el.style.display = 'block';
-			});
 		}
 		
 		// Create all charts
@@ -931,16 +967,8 @@ function updateCharts(data) {
 
 // Refresh data and update charts
 async function refreshData() {
-	showLoading();
-	try {
-		var data = await fetchData();
-		if (data) {
-			updateCharts(data);
-		}
-	} finally {
-		// Hide loading bar immediately after charts update
-		hideLoading();
-	}
+	var data = await fetchData();
+	if (data) updateCharts(data);
 }
 
 // Initialize when DOM is ready
@@ -997,15 +1025,14 @@ document.addEventListener('DOMContentLoaded', function() {
 		});
 	}
 	
-	// Reset zoom button handlers
+	// Bind once per canvas. Filtering replaces the chart instance on it.
 	var resetZoomBtns = document.querySelectorAll('.reset-zoom-btn');
 	resetZoomBtns.forEach(function(btn) {
-		btn.addEventListener('click', function() {
-			var chartName = this.getAttribute('data-chart');
-			if (chartName && charts[chartName]) {
-				charts[chartName].resetZoom();
-			}
-		});
+		var chartName = btn.getAttribute('data-chart');
+		var canvas = document.getElementById(chartName + 'Chart');
+		var reset = function() { resetZoom(chartName); };
+		btn.addEventListener('click', reset);
+		if (canvas) canvas.addEventListener('dblclick', reset);
 	});
 	
 	// Export CSV button handler
