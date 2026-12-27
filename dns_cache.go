@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"log"
 	"net"
 	"time"
@@ -21,67 +22,57 @@ func NewDNSCache(ttl time.Duration) *DNSCache {
 	}
 }
 
-// Resolve resolves a target address, using cache if available and valid
-// Returns the IP to ping and whether IP changed from last resolution
+// Resolve uses the system resolver with the normal cache policy.
 func (dc *DNSCache) Resolve(targetAddr string) (string, bool, error) {
-	// Check if it's already an IP address
-	if net.ParseIP(targetAddr) != nil {
-		// It's an IP, no DNS needed
+	return dc.resolve(Target{TargetAddr: targetAddr}, 0)
+}
+
+// Startup and scheduled probes use the same resolver and timeout.
+func (pm *PingMonitor) resolveTarget(target Target) (string, bool, error) {
+	return pm.dnsCache.resolve(target, pm.getTargetTimeout(target))
+}
+
+func (dc *DNSCache) resolve(target Target, timeout time.Duration) (string, bool, error) {
+	targetAddr := target.TargetAddr
+	if isIPAddress(targetAddr) {
 		return targetAddr, false, nil
 	}
-
-	dc.mu.RLock()
-	entry, exists := dc.entries[targetAddr]
-	dc.mu.RUnlock()
-
-	now := time.Now()
-	
-	if exists {
-		entry.mu.RLock()
-		cachedIP, expires := entry.ResolvedIP, entry.ExpiresAt
-		entry.mu.RUnlock()
-		if now.Before(expires) {
-			return cachedIP, false, nil
+	if !target.BypassDNSCache {
+		if ip, server := dc.cachedIP(targetAddr, 0); ip != "" && server == target.DNSServer {
+			return ip, false, nil
 		}
 	}
 
-	// Lookups can finish after a cleanup pass or another refresh.
-	ips, err := net.LookupIP(targetAddr)
-	if err == nil && len(ips) == 0 {
-		err = &net.DNSError{Err: "no IP addresses found", Name: targetAddr, IsNotFound: true}
+	ctx := context.Background()
+	if timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, timeout)
+		defer cancel()
+	}
+	resolvedIP, err := lookupTargetIP(ctx, target)
+	if target.BypassDNSCache {
+		// Never publish results or substitute a stale IP on lookup failure.
+		return resolvedIP, false, err
 	}
 	if err != nil {
-		if fallbackIP := dc.GetCachedIP(targetAddr); fallbackIP != "" {
+		if fallbackIP, server := dc.cachedIP(targetAddr, dnsFallbackGrace); fallbackIP != "" && server == target.DNSServer {
 			log.Printf("⚠️  DNS lookup failed for %s, using cached IP %s: %v", targetAddr, fallbackIP, err)
 			return fallbackIP, false, nil
 		}
 		return "", false, err
 	}
 
-	// Use first IPv4 address (prefer IPv4 for ICMP ping)
-	var resolvedIP string
-	for _, ip := range ips {
-		if ip.To4() != nil {
-			resolvedIP = ip.String()
-			break
-		}
-	}
-	
-	// If no IPv4, use first IPv6
-	if resolvedIP == "" {
-		resolvedIP = ips[0].String()
-	}
-
 	// Publish the result even if the previous entry was evicted during lookup.
 	dc.mu.Lock()
 	oldIP := ""
-	if previous := dc.entries[targetAddr]; previous != nil {
+	if previous := dc.entries[targetAddr]; previous != nil && previous.DNSServer == target.DNSServer {
 		oldIP = previous.ResolvedIP
 	}
-	now = time.Now()
+	now := time.Now()
 	dc.entries[targetAddr] = &DNSCacheEntry{
 		ResolvedIP:  resolvedIP,
 		OriginalDNS: targetAddr,
+		DNSServer:   target.DNSServer,
 		CachedAt:    now,
 		ExpiresAt:   now.Add(dc.ttl),
 	}
@@ -97,22 +88,46 @@ func (dc *DNSCache) Resolve(targetAddr string) (string, bool, error) {
 	return resolvedIP, ipChanged, nil
 }
 
+func lookupTargetIP(ctx context.Context, target Target) (string, error) {
+	if target.DNSServer != "" {
+		return lookupDirectIP(ctx, target.TargetAddr, target.DNSServer)
+	}
+	ips, err := net.DefaultResolver.LookupIP(ctx, "ip", target.TargetAddr)
+	if err != nil {
+		return "", err
+	}
+	for _, ip := range ips {
+		if ip.To4() != nil {
+			return ip.String(), nil
+		}
+	}
+	if len(ips) == 0 {
+		return "", &net.DNSError{Err: "no IP addresses found", Name: target.TargetAddr, IsNotFound: true}
+	}
+	return ips[0].String(), nil
+}
+
 // GetCachedIP includes stale addresses only during the fallback grace period.
 func (dc *DNSCache) GetCachedIP(targetAddr string) string {
+	ip, _ := dc.cachedIP(targetAddr, dnsFallbackGrace)
+	return ip
+}
+
+func (dc *DNSCache) cachedIP(targetAddr string, grace time.Duration) (ip, server string) {
 	dc.mu.RLock()
-	entry, exists := dc.entries[targetAddr]
+	entry := dc.entries[targetAddr]
 	dc.mu.RUnlock()
 
-	if !exists {
-		return ""
+	if entry == nil {
+		return "", ""
 	}
 
 	entry.mu.RLock()
 	defer entry.mu.RUnlock()
-	if !time.Now().Before(entry.ExpiresAt.Add(dnsFallbackGrace)) {
-		return ""
+	if !time.Now().Before(entry.ExpiresAt.Add(grace)) {
+		return "", ""
 	}
-	return entry.ResolvedIP
+	return entry.ResolvedIP, entry.DNSServer
 }
 
 // InvalidateCache forces a cache entry to be re-resolved on next ping
@@ -170,6 +185,7 @@ func (dc *DNSCache) GetCacheInfo() map[string]interface{} {
 		entry.mu.RLock()
 		entryInfo := map[string]interface{}{
 			"dns":            entry.OriginalDNS,
+			"dns_server":     entry.DNSServer,
 			"ip":             entry.ResolvedIP,
 			"cached_at":      entry.CachedAt.Format("2006-01-02 15:04:05"),
 			"expires_in_sec": int(entry.ExpiresAt.Sub(now).Seconds()),

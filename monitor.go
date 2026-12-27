@@ -5,7 +5,6 @@ import (
 	"html/template"
 	"log"
 	"math/rand"
-	"net"
 	"net/http"
 	"os"
 	"sync"
@@ -501,9 +500,9 @@ func (pm *PingMonitor) getReportTime() time.Time {
 func (pm *PingMonitor) preResolveDNSTargets() {
 	dnsTargets := make([]Target, 0)
 	
-	// Identify DNS targets (not IPs)
+	// Only warm targets that will actually use the cache.
 	for _, target := range pm.config.Targets {
-		if net.ParseIP(target.TargetAddr) == nil {
+		if !target.BypassDNSCache && !isIPAddress(target.TargetAddr) {
 			dnsTargets = append(dnsTargets, target)
 		}
 	}
@@ -521,7 +520,7 @@ func (pm *PingMonitor) preResolveDNSTargets() {
 		wg.Add(1)
 		go func(t Target) {
 			defer wg.Done()
-			resolvedIP, _, err := pm.dnsCache.Resolve(t.TargetAddr)
+			resolvedIP, _, err := pm.resolveTarget(t)
 			if err != nil {
 				log.Printf("⚠️  Pre-resolution failed for %s: %v", t.Name, err)
 			} else {

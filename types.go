@@ -128,6 +128,7 @@ type ReportWithContent struct {
 type DNSCacheEntry struct {
 	ResolvedIP  string    // The resolved IP address
 	OriginalDNS string    // The original DNS name
+	DNSServer   string    // Empty for the system resolver
 	CachedAt    time.Time // When this was cached
 	ExpiresAt   time.Time // When this cache expires
 	mu          sync.RWMutex

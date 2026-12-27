@@ -87,6 +87,8 @@
     {
       "name": "Example Website",
       "target": "example.com",
+      "bypass_dns_cache": false,
+      "dns_server": "",
       "ping_time_threshold_ms": 500,
       "packet_loss_threshold_percent": 40,
       "timeout_seconds": 15

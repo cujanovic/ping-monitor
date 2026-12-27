@@ -21,7 +21,7 @@ A Go-based service that monitors IP addresses and sends email notifications when
 - **HTTP Dashboard**: Web interface for viewing reports and current status
 - **Authentication System**: Secure Argon2id password authentication with session management (optional)
 - **State Persistence**: Incidents are saved to disk and survive service restarts/updates
-- **DNS Caching**: Smart caching for DDNS targets with automatic IP change detection (reduces DNS queries by 90%)
+- **DNS checks** support per-target DNS servers, optional caching and DDNS address change detection.
 
 ## Email Service: Brevo (Recommended)
 
@@ -140,6 +140,8 @@ Edit `config.json` to add your monitoring targets:
     {
       "name": "Example Domain",
       "target": "example.com",
+      "bypass_dns_cache": false,
+      "dns_server": "",
       "ping_time_threshold_ms": 500,
       "packet_loss_threshold_percent": 40,
       "timeout_seconds": 15
@@ -347,7 +349,34 @@ See **[AUTHENTICATION.md](AUTHENTICATION.md)**
   - **target**: IP address or domain name to ping
   - **ping_time_threshold_ms** (optional): Per-target latency threshold in milliseconds. If not specified, uses global threshold
   - **packet_loss_threshold_percent** (optional): Per-target packet loss threshold as percentage. If not specified, uses global threshold
-  - **timeout_seconds** (optional): Per-target timeout in seconds. If not specified, uses default_timeout_seconds
+  - **timeout_seconds** sets the time limit for DNS resolution and separately for ICMP. It defaults to `default_timeout_seconds`.
+  - **bypass_dns_cache** defaults to `false`. Set it to `true` for a fresh lookup on every probe, including rapid checks, with no stale IP fallback.
+  - **dns_server** selects the server for this domain. Use a numeric address and port such as `192.0.2.53:53` or `[2001:db8::53]:53`. Omit it to use the system resolver.
+
+#### Checking a DNS server and a host together
+
+To detect a DNS outage even when the host still answers pings, add a target like this to `targets`. Replace the example domain and server with your own.
+
+```json
+{
+  "name": "Authoritative DNS and ping",
+  "target": "example.com",
+  "bypass_dns_cache": true,
+  "dns_server": "192.0.2.53:53",
+  "timeout_seconds": 5
+}
+```
+
+Each probe asks the specified server for the domain's address, then pings the returned IP. A DNS failure skips the ping and counts as a failed check. The latency graph measures ICMP round-trip time. These options apply only to domain targets.
+
+| `dns_server` | `bypass_dns_cache` | Lookup behavior |
+|---|---|---|
+| Omitted | `false` | System resolver with the monitor's normal cache and fallback |
+| Omitted | `true` | System resolver on every probe. OS and upstream caches may still answer. |
+| Set | `false` | Specified server with the monitor's normal cache and fallback |
+| Set | `true` | Specified server on every probe, without local fallback |
+
+A custom server receives the exact domain name, independent of the hosts file and DNS search suffixes. The monitor asks for IPv4 first and tries IPv6 if the response contains no IPv4 address. It retries truncated UDP responses over TCP on the same server. All DNS requests in a probe share one timeout. To check authoritative DNS availability, point `dns_server` directly at the authoritative server. A recursive server may respond from its own cache.
 
 ## Email Notifications
 
@@ -571,7 +600,7 @@ Monitors not just complete failures but also partial packet loss. Perfect for de
 Uses a worker pool pattern to efficiently handle large numbers of targets. The `max_concurrent_pings` setting prevents overwhelming your network or system resources.
 
 ### DNS Caching for DDNS Targets
-Intelligent DNS caching reduces DNS queries by **90%** while maintaining full DDNS functionality:
+These cache settings apply to domain targets with `bypass_dns_cache` omitted or set to `false`.
 
 **How it works:**
 - DNS names resolved once every TTL period (default: 5 minutes)
@@ -583,7 +612,7 @@ Intelligent DNS caching reduces DNS queries by **90%** while maintaining full DD
 **Configuration:**
 ```json
 {
-  "dns_cache_ttl_minutes": 5  // Default: 5 minutes
+  "dns_cache_ttl_minutes": 5
 }
 ```
 
@@ -681,7 +710,7 @@ The monitor writes a temporary file and renames it into place after the write su
 ### Additional Performance Optimizations
 The service includes several low-overhead optimizations for maximum efficiency:
 
-**Parallel DNS Pre-resolution:** All DNS targets are resolved in parallel at startup, eliminating 2-4 second delay on first ping cycle. DNS cache is populated before monitoring begins.
+**Parallel DNS pre-resolution** warms the cache at startup using each domain's configured resolver. Targets that bypass the cache make their first lookup during their first probe.
 
 **Cached Timestamps:** `time.Now()` is called once per cycle instead of 3-4 times, reducing syscalls by 67-75% and lowering CPU usage by 1-2%.
 

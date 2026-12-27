@@ -1,12 +1,49 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+func TestTargetDNSSettings(t *testing.T) {
+	cfg := readTestConfig(t, "")
+	if cfg.Targets[0].BypassDNSCache || cfg.Targets[0].DNSServer != "" {
+		t.Fatal("omitting DNS options must preserve the system resolver and cache")
+	}
+	var target Target
+	if err := json.Unmarshal([]byte(`{
+		"name":"DNS service", "target":"service.test",
+		"dns_server":"192.0.2.53:53", "bypass_dns_cache":true
+	}`), &target); err != nil {
+		t.Fatal(err)
+	}
+	if !target.BypassDNSCache || target.DNSServer != "192.0.2.53:53" {
+		t.Fatalf("DNS options not decoded: %+v", target)
+	}
+	for _, server := range []string{"", target.DNSServer, "[2001:db8::1]:5353"} {
+		for _, bypass := range []bool{false, true} {
+			target.DNSServer, target.BypassDNSCache = server, bypass
+			cfg.Targets[0] = target
+			if err := ValidateConfig(cfg); err != nil {
+				t.Errorf("valid DNS settings %+v: %v", target, err)
+			}
+		}
+	}
+	for _, server := range []string{"192.0.2.1", "dns.example:53", ":53", "127.0.0.1:0", "[::1]:65536", "127.0.0.1:dns"} {
+		cfg.Targets[0].DNSServer = server
+		if err := ValidateConfig(cfg); err == nil || !strings.Contains(err.Error(), "dns_server") {
+			t.Errorf("invalid dns_server %q: %v", server, err)
+		}
+	}
+	cfg.Targets[0] = Target{Name: "IP", TargetAddr: "192.0.2.1", BypassDNSCache: true}
+	if err := ValidateConfig(cfg); err == nil || !strings.Contains(err.Error(), "domain name") {
+		t.Errorf("DNS options on a literal IP: %v", err)
+	}
+}
 
 func readTestConfig(t *testing.T, settings string) Config {
 	t.Helper()

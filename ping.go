@@ -60,11 +60,12 @@ func (pm *PingMonitor) monitoringEnabled(target Target) bool {
 // probeTarget performs the network operation. All outcomes, including DNS
 // and socket errors, go through the same accounting path in pingTarget.
 func (pm *PingMonitor) probeTarget(target Target) (bool, int, float64) {
-	// Resolve target address using DNS cache (handles both IPs and DNS names)
-	resolvedAddr, ipChanged, err := pm.dnsCache.Resolve(target.TargetAddr)
+	resolvedAddr, ipChanged, err := pm.resolveTarget(target)
 	if err != nil {
 		LogWarn("DNS resolution failed", "target", formatTargetInfo(target), "error", err)
-		log.Printf("⚠️  DNS resolution failed for %s: %v", formatTargetInfo(target), err)
+		msg := fmt.Sprintf("⚠️  DNS resolution failed for %s: %v", formatTargetInfo(target), err)
+		log.Print(msg)
+		pm.addLog(msg)
 		return false, 100, 0
 	}
 

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"math"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -76,6 +77,8 @@ type Email struct {
 type Target struct {
 	Name                       string `json:"name"`
 	TargetAddr                 string `json:"target"`
+	BypassDNSCache             bool   `json:"bypass_dns_cache,omitempty"`
+	DNSServer                  string `json:"dns_server,omitempty"`
 	PingThresholdMs            int    `json:"ping_time_threshold_ms,omitempty"`
 	PacketLossThresholdPercent int    `json:"packet_loss_threshold_percent,omitempty"`
 	TimeoutSeconds             int    `json:"timeout_seconds,omitempty"`
@@ -366,6 +369,16 @@ func ValidateConfig(config Config) error {
 			errors = append(errors, fmt.Sprintf("duplicate target address: %s", target.TargetAddr))
 		}
 		targetAddrs[target.TargetAddr] = true
+
+		if target.DNSServer != "" {
+			server, err := netip.ParseAddrPort(target.DNSServer)
+			if err != nil || server.Port() == 0 {
+				errors = append(errors, fmt.Sprintf("target[%d].dns_server must be an IP address with a port from 1 to 65535 (e.g. 192.0.2.53:53 or [::1]:53)", i))
+			}
+		}
+		if (target.BypassDNSCache || target.DNSServer != "") && isIPAddress(target.TargetAddr) {
+			errors = append(errors, fmt.Sprintf("target[%d] requires a domain name to use bypass_dns_cache or dns_server", i))
+		}
 
 		// Validate per-target thresholds
 		if target.PingThresholdMs < 0 {
