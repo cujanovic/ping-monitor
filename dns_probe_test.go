@@ -2,8 +2,10 @@ package main
 
 import (
 	"encoding/binary"
+	"errors"
 	"io"
 	"net"
+	"syscall"
 	"testing"
 	"time"
 
@@ -18,6 +20,12 @@ func startProbeDNS(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
+	serveProbeDNS(t, conn)
+	return conn.LocalAddr().String()
+}
+
+func serveProbeDNS(t *testing.T, conn net.PacketConn) {
+	t.Helper()
 	done := make(chan struct{})
 	t.Cleanup(func() {
 		conn.Close()
@@ -54,6 +62,16 @@ func startProbeDNS(t *testing.T) string {
 				}
 			case "silent.test.":
 				continue
+			case "zero.test.", "mixed.test.":
+				if q.Type == dnsmessage.TypeAAAA {
+					msg.Answers = []dnsmessage.Resource{{Header: header, Body: &dnsmessage.AAAAResource{}}}
+				} else {
+					msg.Answers = []dnsmessage.Resource{{Header: header, Body: &dnsmessage.AResource{}}}
+					if q.Name.String() == "mixed.test." {
+						body := &dnsmessage.AResource{A: [4]byte{192, 0, 2, 99}}
+						msg.Answers = append(msg.Answers, dnsmessage.Resource{Header: header, Body: body})
+					}
+				}
 			case "tcp.test.":
 				msg.Truncated = true
 			default:
@@ -70,21 +88,47 @@ func startProbeDNS(t *testing.T) string {
 			}
 		}
 	}()
-	return conn.LocalAddr().String()
+}
+
+func TestDNSUnspecifiedAddresses(t *testing.T) {
+	server := startProbeDNS(t)
+	target := Target{Name: "zero", TargetAddr: "zero.test", DNSServer: server}
+	pm := testMonitor(t, Config{Targets: []Target{target}}, nil)
+	if ip, _, err := pm.resolveTarget(target); err == nil || ip != "" {
+		t.Errorf("unspecified DNS response accepted: %q, %v", ip, err)
+	}
+	target.TargetAddr = "mixed.test"
+	if ip, _, err := pm.resolveTarget(target); err != nil || ip != "192.0.2.99" {
+		t.Errorf("missed usable address in mixed response: %q, %v", ip, err)
+	}
+}
+
+// An ephemeral port free for TCP may already be occupied by UDP.
+func startProbeDNSWithTCP(t *testing.T) *net.TCPListener {
+	t.Helper()
+	for range 10 {
+		listener, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			t.Fatal(err)
+		}
+		conn, err := net.ListenPacket("udp4", listener.Addr().String())
+		if err == nil {
+			t.Cleanup(func() { listener.Close() })
+			serveProbeDNS(t, conn)
+			return listener
+		}
+		listener.Close()
+		if !errors.Is(err, syscall.EADDRINUSE) {
+			t.Fatal(err)
+		}
+	}
+	t.Fatal("no free port for both UDP and TCP")
+	return nil
 }
 
 func TestCustomDNSTruncatedReply(t *testing.T) {
-	server := startProbeDNS(t)
-	addr, err := net.ResolveTCPAddr("tcp4", server)
-	if err != nil {
-		t.Fatal(err)
-	}
-	listener, err := net.ListenTCP("tcp4", addr)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-	target := Target{Name: "tcp", TargetAddr: "tcp.test.", DNSServer: server, TimeoutSeconds: 3}
+	listener := startProbeDNSWithTCP(t)
+	target := Target{Name: "tcp", TargetAddr: "tcp.test.", DNSServer: listener.Addr().String(), TimeoutSeconds: 3}
 	pm := testMonitor(t, Config{Targets: []Target{target}}, nil)
 	deadline := time.Now().Add(3 * time.Second)
 	listener.SetDeadline(deadline)
@@ -155,6 +199,20 @@ func TestCustomDNSCache(t *testing.T) {
 	target.DNSServer = startProbeDNS(t)
 	if ip, changed, err := pm.resolveTarget(target); err != nil || changed || ip != "192.0.2.1" {
 		t.Fatalf("different server reused the previous cache: ip=%q changed=%v err=%v", ip, changed, err)
+	}
+}
+
+func TestPausedTargetSkipsStartupDNS(t *testing.T) {
+	target := Target{Name: "paused", TargetAddr: "service.test", DNSServer: startProbeDNS(t)}
+	pm := testMonitor(t, Config{Targets: []Target{target}}, nil)
+	pm.disabledTargets[target.TargetAddr] = true
+	pm.preResolveDNSTargets()
+	if ip := pm.dnsCache.GetCachedIP(target.TargetAddr); ip != "" {
+		t.Fatalf("paused target populated the cache with %q", ip)
+	}
+	delete(pm.disabledTargets, target.TargetAddr)
+	if ip, _, err := pm.resolveTarget(target); err != nil || ip != "192.0.2.1" {
+		t.Fatalf("first query should occur after resume, got %q, %v", ip, err)
 	}
 }
 

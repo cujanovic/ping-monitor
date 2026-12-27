@@ -273,6 +273,8 @@ func ValidateConfig(config Config) error {
 	}
 	if config.DNSCacheTTLMinutes < 0 {
 		errors = append(errors, "dns_cache_ttl_minutes cannot be negative")
+	} else if int64(config.DNSCacheTTLMinutes) > math.MaxInt64/int64(time.Minute) {
+		errors = append(errors, "dns_cache_ttl_minutes exceeds the supported duration")
 	}
 
 	// Validate email config
@@ -372,8 +374,8 @@ func ValidateConfig(config Config) error {
 
 		if target.DNSServer != "" {
 			server, err := netip.ParseAddrPort(target.DNSServer)
-			if err != nil || server.Port() == 0 {
-				errors = append(errors, fmt.Sprintf("target[%d].dns_server must be an IP address with a port from 1 to 65535 (e.g. 192.0.2.53:53 or [::1]:53)", i))
+			if err != nil || server.Port() == 0 || server.Addr().Unmap().IsUnspecified() {
+				errors = append(errors, fmt.Sprintf("target[%d].dns_server must specify a non-wildcard IP address with a port from 1 to 65535 (e.g. 192.0.2.53:53 or [::1]:53)", i))
 			}
 		}
 		if (target.BypassDNSCache || target.DNSServer != "") && isIPAddress(target.TargetAddr) {

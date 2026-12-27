@@ -33,7 +33,10 @@ func TestTargetDNSSettings(t *testing.T) {
 			}
 		}
 	}
-	for _, server := range []string{"192.0.2.1", "dns.example:53", ":53", "127.0.0.1:0", "[::1]:65536", "127.0.0.1:dns"} {
+	for _, server := range []string{
+		"192.0.2.1", "dns.example:53", ":53", "127.0.0.1:0", "[::1]:65536", "127.0.0.1:dns",
+		"0.0.0.0:53", "[::]:53", "[::ffff:0.0.0.0]:53",
+	} {
 		cfg.Targets[0].DNSServer = server
 		if err := ValidateConfig(cfg); err == nil || !strings.Contains(err.Error(), "dns_server") {
 			t.Errorf("invalid dns_server %q: %v", server, err)
@@ -42,6 +45,13 @@ func TestTargetDNSSettings(t *testing.T) {
 	cfg.Targets[0] = Target{Name: "IP", TargetAddr: "192.0.2.1", BypassDNSCache: true}
 	if err := ValidateConfig(cfg); err == nil || !strings.Contains(err.Error(), "domain name") {
 		t.Errorf("DNS options on a literal IP: %v", err)
+	}
+}
+
+func TestDNSCacheTTLOverflow(t *testing.T) {
+	cfg := readTestConfig(t, `"dns_cache_ttl_minutes":153722868,`)
+	if err := ValidateConfig(cfg); err == nil || !strings.Contains(err.Error(), "dns_cache_ttl_minutes") {
+		t.Fatalf("overflowing DNS TTL accepted: %v", err)
 	}
 }
 

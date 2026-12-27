@@ -24,58 +24,95 @@ func NewDNSCache(ttl time.Duration) *DNSCache {
 
 // Resolve uses the system resolver with the normal cache policy.
 func (dc *DNSCache) Resolve(targetAddr string) (string, bool, error) {
-	return dc.resolve(Target{TargetAddr: targetAddr}, 0)
+	ip, entry, err := dc.lookup(context.Background(), Target{TargetAddr: targetAddr}, 0)
+	return ip, dc.publish(entry), err
 }
 
-// Startup and scheduled probes use the same resolver and timeout.
+// Resolve a startup lookup under the same pause rules as a scheduled probe.
 func (pm *PingMonitor) resolveTarget(target Target) (string, bool, error) {
-	return pm.dnsCache.resolve(target, pm.getTargetTimeout(target))
+	pm.mu.RLock()
+	generation := pm.pauseGeneration[target.TargetAddr]
+	pm.mu.RUnlock()
+
+	ip, entry, err := pm.lookupTarget(target, generation)
+	pm.mu.RLock()
+	defer pm.mu.RUnlock()
+	if !pm.probeCurrentLocked(target, generation) {
+		return "", false, context.Canceled
+	}
+	return ip, pm.dnsCache.publish(entry), err
 }
 
-func (dc *DNSCache) resolve(target Target, timeout time.Duration) (string, bool, error) {
+func (pm *PingMonitor) lookupTarget(target Target, generation uint64) (string, *DNSCacheEntry, error) {
+	pm.mu.RLock()
+	active := pm.probeCurrentLocked(target, generation)
+	pm.mu.RUnlock()
+	if !active {
+		return "", nil, context.Canceled
+	}
+	return pm.dnsCache.lookup(pm.stopCtx, target, pm.getTargetTimeout(target))
+}
+
+// A lookup returns a pending entry. The caller publishes it only after
+// verifying that the probe did not straddle a pause or shutdown.
+func (dc *DNSCache) lookup(ctx context.Context, target Target, timeout time.Duration) (string, *DNSCacheEntry, error) {
 	targetAddr := target.TargetAddr
 	if isIPAddress(targetAddr) {
-		return targetAddr, false, nil
+		return targetAddr, nil, nil
 	}
 	if !target.BypassDNSCache {
 		if ip, server := dc.cachedIP(targetAddr, 0); ip != "" && server == target.DNSServer {
-			return ip, false, nil
+			return ip, nil, nil
 		}
 	}
 
-	ctx := context.Background()
 	if timeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, timeout)
 		defer cancel()
 	}
 	resolvedIP, err := lookupTargetIP(ctx, target)
+	if ctx.Err() == context.Canceled {
+		return "", nil, ctx.Err()
+	}
 	if target.BypassDNSCache {
 		// Never publish results or substitute a stale IP on lookup failure.
-		return resolvedIP, false, err
+		return resolvedIP, nil, err
 	}
 	if err != nil {
 		if fallbackIP, server := dc.cachedIP(targetAddr, dnsFallbackGrace); fallbackIP != "" && server == target.DNSServer {
 			log.Printf("⚠️  DNS lookup failed for %s, using cached IP %s: %v", targetAddr, fallbackIP, err)
-			return fallbackIP, false, nil
+			return fallbackIP, nil, nil
 		}
-		return "", false, err
+		return "", nil, err
 	}
 
-	// Publish the result even if the previous entry was evicted during lookup.
-	dc.mu.Lock()
-	oldIP := ""
-	if previous := dc.entries[targetAddr]; previous != nil && previous.DNSServer == target.DNSServer {
-		oldIP = previous.ResolvedIP
-	}
 	now := time.Now()
-	dc.entries[targetAddr] = &DNSCacheEntry{
+	return resolvedIP, &DNSCacheEntry{
 		ResolvedIP:  resolvedIP,
 		OriginalDNS: targetAddr,
 		DNSServer:   target.DNSServer,
 		CachedAt:    now,
 		ExpiresAt:   now.Add(dc.ttl),
+	}, nil
+}
+
+// An overlapping rapid check may have finished while an earlier ping was in flight.
+func (dc *DNSCache) publish(entry *DNSCacheEntry) bool {
+	if entry == nil {
+		return false
 	}
+	targetAddr, resolvedIP := entry.OriginalDNS, entry.ResolvedIP
+	dc.mu.Lock()
+	oldIP := ""
+	if previous := dc.entries[targetAddr]; previous != nil && previous.DNSServer == entry.DNSServer {
+		if previous.CachedAt.After(entry.CachedAt) {
+			dc.mu.Unlock()
+			return false
+		}
+		oldIP = previous.ResolvedIP
+	}
+	dc.entries[targetAddr] = entry
 	dc.mu.Unlock()
 
 	ipChanged := oldIP != "" && oldIP != resolvedIP
@@ -85,7 +122,7 @@ func (dc *DNSCache) resolve(target Target, timeout time.Duration) (string, bool,
 		log.Printf("📝 DNS cached: %s → %s (expires in %v)", targetAddr, resolvedIP, dc.ttl)
 	}
 
-	return resolvedIP, ipChanged, nil
+	return ipChanged
 }
 
 func lookupTargetIP(ctx context.Context, target Target) (string, error) {
@@ -96,15 +133,22 @@ func lookupTargetIP(ctx context.Context, target Target) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	var ipv6 net.IP
 	for _, ip := range ips {
+		if ip.IsUnspecified() {
+			continue
+		}
 		if ip.To4() != nil {
 			return ip.String(), nil
 		}
+		if ipv6 == nil {
+			ipv6 = ip
+		}
 	}
-	if len(ips) == 0 {
-		return "", &net.DNSError{Err: "no IP addresses found", Name: target.TargetAddr, IsNotFound: true}
+	if ipv6 == nil {
+		return "", &net.DNSError{Err: "no usable IP addresses found", Name: target.TargetAddr, IsNotFound: true}
 	}
-	return ips[0].String(), nil
+	return ipv6.String(), nil
 }
 
 // GetCachedIP includes stale addresses only during the fallback grace period.

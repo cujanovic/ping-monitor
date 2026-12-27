@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"time"
@@ -22,22 +23,39 @@ func (pm *PingMonitor) runProbe(target Target, updateStats bool, applyLocked fun
 	var completed, success bool
 	var loss int
 	var latency float64
+	var pending *DNSCacheEntry
 	pm.workerPool.Run(func() {
-		if !pm.monitoringEnabled(target) {
+		resolvedAddr, entry, err := pm.lookupTarget(target, generation)
+		pm.mu.RLock()
+		active := pm.probeCurrentLocked(target, generation)
+		pm.mu.RUnlock()
+		if !active {
 			return
 		}
-		success, loss, latency = pm.probeTarget(target)
+		if err != nil {
+			LogWarn("DNS resolution failed", "target", formatTargetInfo(target), "error", err)
+			msg := fmt.Sprintf("⚠️  DNS resolution failed for %s: %v", formatTargetInfo(target), err)
+			log.Print(msg)
+			pm.addLog(msg)
+			loss = 100
+		} else {
+			pending = entry
+			success, loss, latency = pm.pingResolved(target, resolvedAddr)
+		}
 		completed = true
 	})
 	pm.mu.Lock()
 	defer pm.mu.Unlock()
-	if !completed || pm.disabledTargets[target.TargetAddr] || generation != pm.pauseGeneration[target.TargetAddr] {
+	if !completed || !pm.probeCurrentLocked(target, generation) {
 		return LatencyPoint{}, false
 	}
-	select {
-	case <-pm.stopChan:
-		return LatencyPoint{}, false
-	default:
+	if pm.dnsCache.publish(pending) {
+		msg := fmt.Sprintf("🔄 DDNS IP changed for %s: now resolves to %s",
+			formatTargetInfo(target), pending.ResolvedIP)
+		LogInfo("DDNS IP changed", "target", formatTargetInfo(target), "new_ip", pending.ResolvedIP)
+		log.Print(msg)
+		pm.addLog(msg)
+		pm.recordEventLocked(target, "ddns_ip_changed", 0, 0, 0, pending.CachedAt)
 	}
 	point := pm.recordPingResultLocked(target, success, loss, latency, updateStats)
 	if applyLocked != nil {
@@ -57,28 +75,13 @@ func (pm *PingMonitor) monitoringEnabled(target Target) bool {
 	return !pm.disabledTargets[target.TargetAddr]
 }
 
-// probeTarget performs the network operation. All outcomes, including DNS
-// and socket errors, go through the same accounting path in pingTarget.
-func (pm *PingMonitor) probeTarget(target Target) (bool, int, float64) {
-	resolvedAddr, ipChanged, err := pm.resolveTarget(target)
-	if err != nil {
-		LogWarn("DNS resolution failed", "target", formatTargetInfo(target), "error", err)
-		msg := fmt.Sprintf("⚠️  DNS resolution failed for %s: %v", formatTargetInfo(target), err)
-		log.Print(msg)
-		pm.addLog(msg)
-		return false, 100, 0
-	}
+// The caller holds pm.mu for reading or writing.
+func (pm *PingMonitor) probeCurrentLocked(target Target, generation uint64) bool {
+	return pm.stopCtx.Err() == nil && !pm.disabledTargets[target.TargetAddr] &&
+		generation == pm.pauseGeneration[target.TargetAddr]
+}
 
-	// Log DDNS IP changes
-	if ipChanged {
-		logMsg := fmt.Sprintf("🔄 DDNS IP changed for %s: now resolves to %s",
-			formatTargetInfo(target), resolvedAddr)
-		LogInfo("DDNS IP changed", "target", formatTargetInfo(target), "new_ip", resolvedAddr)
-		log.Print(logMsg)
-		pm.addLog(logMsg)
-		pm.recordEvent(target, "ddns_ip_changed", 0, 0, 0)
-	}
-
+func (pm *PingMonitor) pingResolved(target Target, resolvedAddr string) (bool, int, float64) {
 	pinger, err := ping.NewPinger(resolvedAddr)
 	if err != nil {
 		LogError("Error creating pinger", "target", formatTargetInfo(target), "resolved_addr", resolvedAddr, "error", err)
@@ -91,7 +94,13 @@ func (pm *PingMonitor) probeTarget(target Target) (bool, int, float64) {
 	pinger.Timeout = pm.getTargetTimeout(target)
 	pinger.SetPrivileged(pm.config.UseRawSockets) // Configurable: raw sockets for better performance
 
+	// Stop also wakes go-ping when shutdown arrives between echo requests.
+	unregister := context.AfterFunc(pm.stopCtx, pinger.Stop)
+	defer unregister()
 	err = pinger.Run()
+	if pm.stopCtx.Err() != nil {
+		return false, 0, 0
+	}
 	if err != nil {
 		LogError("Error pinging target", "target", formatTargetInfo(target), "error", err)
 		log.Printf("⚠️  Error pinging %s: %v", formatTargetInfo(target), err)

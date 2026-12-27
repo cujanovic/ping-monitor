@@ -5,6 +5,17 @@ import (
 	"time"
 )
 
+func TestLatePingCannotOverwriteNewerDNSResult(t *testing.T) {
+	cache := NewDNSCache(time.Minute)
+	const host = "service.test"
+	now := time.Now()
+	cache.publish(&DNSCacheEntry{OriginalDNS: host, ResolvedIP: "192.0.2.2", CachedAt: now, ExpiresAt: now.Add(time.Minute)})
+	old := &DNSCacheEntry{OriginalDNS: host, ResolvedIP: "192.0.2.1", CachedAt: now.Add(-time.Second), ExpiresAt: now.Add(time.Minute)}
+	if cache.publish(old) || cache.GetCachedIP(host) != "192.0.2.2" {
+		t.Fatal("late ping rolled the cache back or reported a spurious address change")
+	}
+}
+
 func TestDNSFallbackDeadlineIndependentOfCleanup(t *testing.T) {
 	const host, ip = "invalid\x00host", "192.0.2.1"
 	cache := NewDNSCache(time.Minute)

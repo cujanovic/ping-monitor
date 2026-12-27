@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"html/template"
 	"log"
@@ -61,7 +62,9 @@ type PingMonitor struct {
 	disabledTargets    map[string]bool // Dynamically disabled targets (key: target address)
 	pauseGeneration    map[string]uint64 // Reject results from checks started before a pause.
 	stopOnce           sync.Once
-	stopChan           chan struct{}    // Signal to stop all goroutines
+	stopCtx            context.Context
+	cancel             context.CancelFunc
+	stopChan           <-chan struct{} // stopCtx.Done(), shared with scheduled work
 	mu                 sync.RWMutex
 	lifecycleMu        sync.Mutex
 	background         sync.WaitGroup
@@ -133,6 +136,7 @@ func NewPingMonitor(config Config) *PingMonitor {
 		targetLocks[target.TargetAddr] = &TargetLock{}
 	}
 
+	stopCtx, cancel := context.WithCancel(context.Background())
 	pm := &PingMonitor{
 		config:             config,
 		downTargets:               make(map[string]bool),
@@ -160,7 +164,9 @@ func NewPingMonitor(config Config) *PingMonitor {
 		brevoClient:        brevoClient,
 		dnsCache:           dnsCache,
 		asyncLogger:        asyncLogger,
-		stopChan:           make(chan struct{}),
+		stopCtx:            stopCtx,
+		cancel:             cancel,
+		stopChan:           stopCtx.Done(),
 		workerPool:         workerPool,
 		statsCache:         statsCache,
 		incidentsBuffer:    incidentsBuffer,
@@ -195,7 +201,7 @@ func (pm *PingMonitor) Stop() {
 func (pm *PingMonitor) stop() {
 	log.Print("🛑 Stopping PingMonitor...")
 	pm.lifecycleMu.Lock()
-	close(pm.stopChan)
+	pm.cancel()
 	pm.lifecycleMu.Unlock()
 
 	if pm.httpServer != nil {
@@ -502,7 +508,7 @@ func (pm *PingMonitor) preResolveDNSTargets() {
 	
 	// Only warm targets that will actually use the cache.
 	for _, target := range pm.config.Targets {
-		if !target.BypassDNSCache && !isIPAddress(target.TargetAddr) {
+		if !target.BypassDNSCache && !isIPAddress(target.TargetAddr) && pm.monitoringEnabled(target) {
 			dnsTargets = append(dnsTargets, target)
 		}
 	}

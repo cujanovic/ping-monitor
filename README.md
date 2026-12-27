@@ -369,6 +369,8 @@ To detect a DNS outage even when the host still answers pings, add a target like
 
 Each probe asks the specified server for the domain's address, then pings the returned IP. A DNS failure skips the ping and counts as a failed check. The latency graph measures ICMP round-trip time. These options apply only to domain targets.
 
+Use an explicit IP for the DNS server. The monitor rejects unspecified server addresses such as `0.0.0.0:53` and `[::]:53` and skips unspecified addresses in DNS replies. To query a local resolver, use `127.0.0.1:53` or `[::1]:53`.
+
 | `dns_server` | `bypass_dns_cache` | Lookup behavior |
 |---|---|---|
 | Omitted | `false` | System resolver with the monitor's normal cache and fallback |
@@ -710,7 +712,7 @@ The monitor writes a temporary file and renames it into place after the write su
 ### Additional Performance Optimizations
 The service includes several low-overhead optimizations for maximum efficiency:
 
-**Parallel DNS pre-resolution** warms the cache at startup using each domain's configured resolver. Targets that bypass the cache make their first lookup during their first probe.
+**Parallel DNS pre-resolution** warms the cache at startup using each enabled domain's configured resolver. Paused targets and targets that bypass the cache skip this step.
 
 **Cached Timestamps:** `time.Now()` is called once per cycle instead of 3-4 times, reducing syscalls by 67-75% and lowering CPU usage by 1-2%.
 
